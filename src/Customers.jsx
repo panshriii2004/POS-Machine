@@ -1,6 +1,52 @@
 import React, { useState, useRef } from 'react';
 import html2canvas from 'html2canvas';
 
+const roundAmt = (val) => Math.round(Number(val) || 0) || 0;
+
+const isMultiBill = (bill) =>
+  bill?.paymentMethod === 'Multi' || bill?.paymentMethod === 'Multi Payment';
+
+const getMultiSplitEntries = (bill) => {
+  if (!isMultiBill(bill) || !bill?.paymentSplit) return [];
+  const cash = roundAmt(bill.paymentSplit.cash);
+  const online = roundAmt(bill.paymentSplit.online);
+  const credit = roundAmt(bill.paymentSplit.credit);
+
+  return [
+    cash > 0 && { label: 'Cash', amount: cash, badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+    online > 0 && { label: 'Online', amount: online, badgeClass: 'bg-blue-50 text-blue-700 border-blue-200' },
+    credit > 0 && { label: 'Credit', amount: credit, badgeClass: 'bg-orange-50 text-orange-700 border-orange-200' },
+  ].filter(Boolean);
+};
+
+const getBillCreditAmount = (bill) => {
+  if (isMultiBill(bill)) {
+    return roundAmt(bill?.paymentSplit?.credit);
+  }
+  if (bill?.paymentMethod === 'Credit') {
+    return Number(bill.total) || 0;
+  }
+  return 0;
+};
+
+// Calculates the post-discount sale refund amount (excludes GST)
+const getDiscountedItemRefund = (item, bill) => {
+  const rawAmt = (Number(item.price) || 0) * (Number(item.returnedQty) || 0);
+  const discountPct = Number(bill?.discountPercent) || 0;
+  return rawAmt * (1 - discountPct / 100);
+};
+
+const getTotalEffectiveRefund = (bill) => {
+  if (!bill?.items) return 0;
+  const discountPct = Number(bill.discountPercent) || 0;
+  const rawReturnedSubtotal = bill.items.reduce(
+    (sum, item) => sum + (Number(item.price) || 0) * (Number(item.returnedQty) || 0),
+    0
+  );
+  if (rawReturnedSubtotal <= 0) return 0;
+  return rawReturnedSubtotal * (1 - discountPct / 100);
+};
+
 export default function Customers({ currentUser, customers, setCustomers, billHistory, storeDetails, isSidebarHidden, showSidebar }) {
   const [search, setSearch] = useState('');
   const [selectedCustomer, setSelectedCustomer] = useState(null);
@@ -22,6 +68,10 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
   const [editingCredit, setEditingCredit] = useState(null);
   const [editCreditAmount, setEditCreditAmount] = useState('');
   const [editCreditNote, setEditCreditNote] = useState('');
+
+  // Customer All Credit Transactions Modal State
+  const [showCustomerCreditModal, setShowCustomerCreditModal] = useState(false);
+  const [creditModalTab, setCreditModalTab] = useState('all');
 
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
   const [newCustName, setNewCustName] = useState('');
@@ -135,9 +185,16 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
     ? billHistory.filter(b => b.customerPhone === selectedCustomer.phone || (b.customerName === selectedCustomer.name && selectedCustomer.phone === 'N/A'))
     : [];
 
+  const customerCreditBills = customerBills.filter((b) => getBillCreditAmount(b) > 0);
+  const customerManualCredits = selectedCustomer?.creditHistory || [];
+  const customerPayments = selectedCustomer?.paymentHistory || [];
+  const totalCustomerCreditEntries = customerCreditBills.length + customerManualCredits.length;
+
   const handleSelectCustomer = (customer) => {
     setSelectedCustomer(customer);
-    setIsFullPageView(false); // Switch to detail view when a customer is clicked
+    setIsFullPageView(false);
+    setShowCustomerCreditModal(false);
+    setCreditModalTab('all');
     if (window.innerWidth < 768) {
       setTimeout(() => {
         detailsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -194,6 +251,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
 
     const updatedCustomers = customers.filter(c => c.id !== selectedCustomer.id);
     setCustomers(updatedCustomers);
+    setShowCustomerCreditModal(false);
     setSelectedCustomer(null); 
 
     if (window.innerWidth < 768) {
@@ -526,8 +584,280 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
         </div>
       )}
 
+      {/* CUSTOMER ALL CREDIT TRANSACTIONS MODAL */}
+      {showCustomerCreditModal && selectedCustomer && (() => {
+        const totalCreditBillsAmt = customerCreditBills.reduce((sum, b) => sum + getBillCreditAmount(b), 0);
+        const totalManualCreditAmt = customerManualCredits.reduce((sum, cr) => sum + (Number(cr.amount) || 0), 0);
+        const totalPaymentsAmt = customerPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+
+        return (
+          <div className="fixed inset-0 bg-black/60 z-50 flex flex-col items-center justify-center p-4 backdrop-blur-sm">
+            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl relative max-h-[90vh] flex flex-col overflow-hidden">
+              <div className="p-5 border-b border-slate-200 flex justify-between items-start gap-4 bg-orange-50/70 shrink-0">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-xl font-bold text-slate-800">💳 Credit Transactions</h2>
+                    <span className="text-xs font-bold bg-orange-100 text-orange-800 border border-orange-200 px-2.5 py-0.5 rounded-full">
+                      {selectedCustomer.name}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    📞 {selectedCustomer.phone || 'N/A'} {selectedCustomer.village ? `• 🌍 ${selectedCustomer.village}` : ''}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  <div className="text-right bg-white border border-orange-200 px-3 py-1.5 rounded-xl shadow-xs">
+                    <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Current Due</div>
+                    <div className={`text-lg font-bold ${selectedCustomer.creditDue > 0 ? 'text-orange-600' : 'text-emerald-600'}`}>
+                      ₹{selectedCustomer.creditDue.toFixed(2)}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setShowCustomerCreditModal(false)}
+                    className="w-8 h-8 flex items-center justify-center bg-white hover:bg-red-500 hover:text-white border border-slate-200 rounded-full text-slate-600 font-bold transition-colors"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              {/* Summary Strip */}
+              <div className="grid grid-cols-3 gap-2.5 p-4 bg-slate-50 border-b border-slate-200 shrink-0">
+                <div className="bg-white p-3 rounded-xl border border-slate-200">
+                  <div className="text-[10px] font-bold text-slate-400 uppercase">Credit Bills ({customerCreditBills.length})</div>
+                  <div className="text-base font-bold text-orange-700 mt-0.5">₹{totalCreditBillsAmt.toFixed(2)}</div>
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-slate-200">
+                  <div className="text-[10px] font-bold text-slate-400 uppercase">Manual Udhaar ({customerManualCredits.length})</div>
+                  <div className="text-base font-bold text-amber-700 mt-0.5">₹{totalManualCreditAmt.toFixed(2)}</div>
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-slate-200">
+                  <div className="text-[10px] font-bold text-slate-400 uppercase">Paid / Settled ({customerPayments.length})</div>
+                  <div className="text-base font-bold text-emerald-700 mt-0.5">₹{totalPaymentsAmt.toFixed(2)}</div>
+                </div>
+              </div>
+
+              {/* Filter Tabs */}
+              <div className="flex gap-2 px-4 py-3 border-b border-slate-100 overflow-x-auto shrink-0 bg-white">
+                {[
+                  { id: 'all', label: `All Credit (${totalCustomerCreditEntries})` },
+                  { id: 'bills', label: `Credit Bills (${customerCreditBills.length})` },
+                  { id: 'manual', label: `Manual Udhaar (${customerManualCredits.length})` },
+                  { id: 'payments', label: `Payments (${customerPayments.length})` },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setCreditModalTab(tab.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border ${
+                      creditModalTab === tab.id
+                        ? 'bg-orange-600 text-white border-orange-600 shadow-xs'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Transactions Body */}
+              <div className="p-4 overflow-y-auto space-y-5 flex-1 custom-scrollbar">
+                {(creditModalTab === 'all' || creditModalTab === 'bills') && (
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2.5">
+                      🧾 POS Credit Bills ({customerCreditBills.length})
+                    </h3>
+                    {customerCreditBills.length === 0 ? (
+                      <p className="text-xs text-slate-400 bg-slate-50 p-3 rounded-xl border border-slate-100">
+                        No POS credit bills recorded for this customer.
+                      </p>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {customerCreditBills.map((bill) => {
+                          const multi = isMultiBill(bill);
+                          const creditPortion = getBillCreditAmount(bill);
+                          const splitEntries = getMultiSplitEntries(bill);
+                          const effectiveRefund = getTotalEffectiveRefund(bill);
+
+                          return (
+                            <div
+                              key={bill.id}
+                              onClick={() => setViewingBill(bill)}
+                              className="p-3.5 bg-white border border-orange-200 hover:border-orange-400 rounded-xl shadow-xs hover:shadow-md cursor-pointer transition-all group"
+                            >
+                              <div className="flex justify-between items-start gap-2">
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono font-bold text-blue-600 group-hover:underline">
+                                      #{bill.id}
+                                    </span>
+                                    <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-orange-100 text-orange-700">
+                                      {multi ? 'Multi (Credit Split)' : 'Credit Bill'}
+                                    </span>
+                                    {effectiveRefund > 0 && (
+                                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-red-50 text-red-600 border border-red-200">
+                                        ↩️ Returned: ₹{effectiveRefund.toFixed(2)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-xs text-slate-500 mt-1">{bill.date}</p>
+                                  <p className="text-xs text-slate-600 mt-1 line-clamp-1">
+                                    {bill.items.map((i) => `${i.name} ×${i.quantity}`).join(', ')}
+                                  </p>
+                                </div>
+
+                                <div className="text-right shrink-0">
+                                  <div className="text-base font-bold text-orange-700">
+                                    ₹{creditPortion.toFixed(2)}
+                                  </div>
+                                  {multi && (
+                                    <div className="text-[10px] text-slate-400">
+                                      Bill Total: ₹{bill.total.toFixed(2)}
+                                    </div>
+                                  )}
+                                  <span className="text-[11px] font-bold text-blue-600 inline-block mt-1">
+                                    View Receipt ➔
+                                  </span>
+                                </div>
+                              </div>
+
+                              {splitEntries.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-slate-100">
+                                  {splitEntries.map((entry) => (
+                                    <span
+                                      key={entry.label}
+                                      className={`text-[10px] font-bold px-2 py-0.5 rounded border ${entry.badgeClass}`}
+                                    >
+                                      {entry.label}: ₹{entry.amount}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {(creditModalTab === 'all' || creditModalTab === 'manual') && (
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2.5">
+                      📦 Manual Credit / Udhaar Entries ({customerManualCredits.length})
+                    </h3>
+                    {customerManualCredits.length === 0 ? (
+                      <p className="text-xs text-slate-400 bg-slate-50 p-3 rounded-xl border border-slate-100">
+                        No manual credit entries recorded for this customer.
+                      </p>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {customerManualCredits.map((credit) => (
+                          <div
+                            key={credit.id}
+                            className="p-3.5 bg-orange-50/70 border border-orange-200 rounded-xl flex justify-between items-center gap-3"
+                          >
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <span className="font-bold text-xs text-orange-800">Manual Credit</span>
+                                <span className="text-[11px] bg-white border border-orange-200 text-orange-800 px-2 py-0.5 rounded font-semibold">
+                                  {credit.date}
+                                </span>
+                              </div>
+                              <p className="text-xs text-slate-700 mt-1">
+                                {credit.note || 'No description provided'}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <span className="font-bold text-orange-700 text-base">
+                                + ₹{Number(credit.amount).toFixed(2)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openEditCredit(credit)}
+                                className="bg-white border border-orange-200 text-orange-600 hover:bg-orange-600 hover:text-white px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors"
+                              >
+                                ✏️ Edit
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {creditModalTab === 'payments' && (
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2.5">
+                      💵 Received Credit Payments ({customerPayments.length})
+                    </h3>
+                    {customerPayments.length === 0 ? (
+                      <p className="text-xs text-slate-400 bg-slate-50 p-3 rounded-xl border border-slate-100">
+                        No credit payments logged yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {customerPayments.map((payment) => (
+                          <div
+                            key={payment.id}
+                            className="p-3.5 bg-emerald-50/70 border border-emerald-200 rounded-xl flex justify-between items-center gap-3"
+                          >
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <span className="font-bold text-xs text-emerald-800">Payment Received</span>
+                                <span className="text-[11px] bg-white border border-emerald-200 text-emerald-800 px-2 py-0.5 rounded font-semibold">
+                                  {payment.date}
+                                </span>
+                              </div>
+                              <p className="text-xs text-slate-700 mt-1">
+                                {payment.note || 'Cash Payment'}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <span className="font-bold text-emerald-700 text-base">
+                                - ₹{Number(payment.amount).toFixed(2)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openEditPayment(payment)}
+                                className="bg-white border border-emerald-200 text-emerald-600 hover:bg-emerald-600 hover:text-white px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors"
+                              >
+                                ✏️ Edit
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="p-4 border-t border-slate-200 bg-slate-50 flex justify-between items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleSendWhatsApp(selectedCustomer)}
+                  className="bg-[#25D366] hover:bg-[#1ebe5d] text-white font-bold px-4 py-2 rounded-xl text-xs transition-colors shadow-xs"
+                >
+                  💬 Send Credit Reminder
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCustomerCreditModal(false)}
+                  className="bg-slate-800 hover:bg-slate-900 text-white font-bold px-5 py-2 rounded-xl text-xs transition-colors"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {editingPayment && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex flex-col items-center justify-center p-4 backdrop-blur-sm">
+        <div className="fixed inset-0 bg-black/60 z-[60] flex flex-col items-center justify-center p-4 backdrop-blur-sm">
           <div className="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-sm relative animate-fade-in-down">
             <button onClick={() => setEditingPayment(null)} className="absolute top-4 right-4 w-8 h-8 flex items-center justify-center bg-slate-100 hover:bg-slate-200 rounded-full text-slate-600 font-bold transition-colors">✕</button>
             <h2 className="text-xl font-bold text-slate-800 mb-1">Edit Payment</h2>
@@ -571,7 +901,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
 
       {/* Edit Manual Credit Modal */}
       {editingCredit && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex flex-col items-center justify-center p-4 backdrop-blur-sm">
+        <div className="fixed inset-0 bg-black/60 z-[60] flex flex-col items-center justify-center p-4 backdrop-blur-sm">
           <div className="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-sm relative animate-fade-in-down">
             <button onClick={() => setEditingCredit(null)} className="absolute top-4 right-4 w-8 h-8 flex items-center justify-center bg-slate-100 hover:bg-slate-200 rounded-full text-slate-600 font-bold transition-colors">✕</button>
             <h2 className="text-xl font-bold text-slate-800 mb-1">Edit Credit Entry</h2>
@@ -613,50 +943,160 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
         </div>
       )}
 
-      {viewingBill && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex flex-col items-center justify-center p-4">
-          <div className="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-md relative max-h-[90vh] overflow-y-auto">
-            <button onClick={() => setViewingBill(null)} className="absolute top-4 right-4 w-8 h-8 flex items-center justify-center bg-slate-100 hover:bg-red-500 hover:text-white rounded-full text-slate-600 font-bold transition-colors">✕</button>
-            
-            <div id="receipt-capture-area" className="bg-white p-4">
-              <h2 className="text-2xl font-bold text-slate-800 mb-1">Receipt #{viewingBill.id}</h2>
-              <p className="text-sm text-slate-500 mb-4">{viewingBill.date}</p>
+      {viewingBill && (() => {
+        const viewingSplitEntries = getMultiSplitEntries(viewingBill);
+        const viewingReturnedItems = viewingBill.items.filter((i) => (i.returnedQty || 0) > 0);
+        // Only post-discount sale amount is deducted (GST is NOT deducted)
+        const effectiveRefundTotal = getTotalEffectiveRefund(viewingBill);
+        const viewingNetTotal = Math.max(0, (viewingBill.total || 0) - effectiveRefundTotal);
+        const hasDiscount = (Number(viewingBill.discountPercent) || 0) > 0;
+
+        return (
+          <div className="fixed inset-0 bg-black/60 z-[60] flex flex-col items-center justify-center p-4">
+            <div className="bg-white p-6 rounded-2xl shadow-2xl w-full max-w-md relative max-h-[90vh] overflow-y-auto">
+              <button onClick={() => setViewingBill(null)} className="absolute top-4 right-4 w-8 h-8 flex items-center justify-center bg-slate-100 hover:bg-red-500 hover:text-white rounded-full text-slate-600 font-bold transition-colors">✕</button>
               
-              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 mb-4 text-sm">
-                <p><strong>Cashier:</strong> {viewingBill.cashierName}</p>
-                <p><strong>Payment Method:</strong> {viewingBill.paymentMethod}</p>
-              </div>
-
-              <h3 className="font-bold text-slate-700 mb-2 uppercase text-xs tracking-wider border-b border-slate-200 pb-1">Items Purchased</h3>
-              <div className="space-y-3 mb-6">
-                {viewingBill.items.map(item => (
-                  <div key={item.id} className="flex justify-between items-start text-sm">
-                    <div>
-                      <p className="font-semibold text-slate-800">{item.name}</p>
-                      <p className="text-xs text-slate-500">{item.quantity} x ₹{item.price.toFixed(2)}</p>
-                    </div>
-                    <p className="font-bold text-slate-800">₹{(item.price * item.quantity).toFixed(2)}</p>
+              <div id="receipt-capture-area" className="bg-white p-4">
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <h2 className="text-2xl font-bold text-slate-800">Receipt #{viewingBill.id}</h2>
+                  {(effectiveRefundTotal > 0 || viewingReturnedItems.length > 0) && (
+                    <span className="bg-red-100 text-red-700 border border-red-200 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase">
+                      Return Logged
+                    </span>
+                  )}
+                </div>
+                <p className="text-sm text-slate-500 mb-4">{viewingBill.date}</p>
+                
+                <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 mb-4 text-sm space-y-1.5">
+                  <p><strong>Cashier:</strong> {viewingBill.cashierName}</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <strong>Payment Method:</strong>
+                    <span className={`px-2 py-0.5 rounded text-xs font-bold border ${
+                      viewingBill.paymentMethod === 'Cash' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
+                      viewingBill.paymentMethod === 'Online' ? 'bg-blue-50 text-blue-700 border-blue-200' :
+                      isMultiBill(viewingBill) ? 'bg-indigo-50 text-indigo-700 border-indigo-200' :
+                      'bg-orange-50 text-orange-700 border-orange-200'
+                    }`}>
+                      {isMultiBill(viewingBill) ? 'Multi Payment' : (viewingBill.paymentMethod || 'Cash')}
+                    </span>
                   </div>
-                ))}
-              </div>
+                  {viewingSplitEntries.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      {viewingSplitEntries.map((entry) => (
+                        <span
+                          key={entry.label}
+                          className={`px-2 py-0.5 rounded text-xs font-bold border ${entry.badgeClass}`}
+                        >
+                          {entry.label}: ₹{entry.amount}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
-              <div className="border-t-2 border-slate-200 pt-4 space-y-1 text-sm">
-                <div className="flex justify-between text-slate-500"><span>Subtotal:</span><span>₹{viewingBill.subtotal.toFixed(2)}</span></div>
-                {viewingBill.discountAmount > 0 && <div className="flex justify-between text-red-500"><span>Discount ({viewingBill.discountPercent}%):</span><span>-₹{viewingBill.discountAmount.toFixed(2)}</span></div>}
-                {viewingBill.gstAmount > 0 && <div className="flex justify-between text-emerald-600"><span>GST ({viewingBill.gstPercent}%):</span><span>+₹{viewingBill.gstAmount.toFixed(2)}</span></div>}
-                <div className="flex justify-between text-xl font-bold text-slate-900 border-t border-slate-200 mt-2 pt-2"><span>Total:</span><span>₹{viewingBill.total.toFixed(2)}</span></div>
+                <h3 className="font-bold text-slate-700 mb-2 uppercase text-xs tracking-wider border-b border-slate-200 pb-1">Items Purchased</h3>
+                <div className="space-y-3 mb-5">
+                  {viewingBill.items.map(item => {
+                    const returnedQty = Number(item.returnedQty) || 0;
+                    const isFullyReturned = item.returned || returnedQty >= item.quantity;
+                    const keptQty = Math.max(0, item.quantity - returnedQty);
+
+                    return (
+                      <div
+                        key={item.id}
+                        className={`flex justify-between items-start text-sm p-2 rounded-lg ${
+                          returnedQty > 0 ? 'bg-red-50/60 border border-red-100' : ''
+                        }`}
+                      >
+                        <div className="pr-2">
+                          <p className={`font-semibold ${isFullyReturned ? 'line-through text-slate-400' : 'text-slate-800'}`}>
+                            {item.name}
+                          </p>
+                          <p className="text-xs text-slate-500">
+                            {item.quantity} x ₹{item.price.toFixed(2)}
+                          </p>
+                          {returnedQty > 0 && (
+                            <span className="inline-block mt-1 text-[11px] font-bold text-red-600 bg-red-100 border border-red-200 px-2 py-0.5 rounded">
+                              ↩️ Returned: {returnedQty} pc{item.returnDate ? ` • ${item.returnDate}` : ''}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className={`font-bold ${isFullyReturned ? 'line-through text-slate-400' : 'text-slate-800'}`}>
+                            ₹{(item.price * item.quantity).toFixed(2)}
+                          </p>
+                          {returnedQty > 0 && !isFullyReturned && (
+                            <p className="text-[11px] font-bold text-emerald-700">
+                              Kept ({keptQty}): ₹{(item.price * keptQty).toFixed(2)}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {viewingReturnedItems.length > 0 && (
+                  <div className="mb-5 p-3 bg-red-50 border border-red-200 rounded-xl text-xs">
+                    <div className="font-bold text-red-700 uppercase tracking-wider mb-1.5">
+                      ↩️ Return Summary ({viewingReturnedItems.length}{' '}
+                      {viewingReturnedItems.length === 1 ? 'Item' : 'Items'})
+                      {hasDiscount ? ` • After ${viewingBill.discountPercent}% Disc.` : ''}
+                    </div>
+                    <div className="space-y-1 text-slate-700">
+                      {viewingReturnedItems.map((ret) => {
+                        const retEffectiveAmt = getDiscountedItemRefund(ret, viewingBill);
+                        return (
+                          <div key={`ret-${ret.id}`} className="flex justify-between">
+                            <span>
+                              {ret.name} × {ret.returnedQty}
+                              {ret.returnDate ? ` (${ret.returnDate})` : ''}
+                            </span>
+                            <span className="font-bold text-red-600">
+                              -₹{retEffectiveAmt.toFixed(2)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="border-t-2 border-slate-200 pt-4 space-y-1 text-sm">
+                  <div className="flex justify-between text-slate-500"><span>Subtotal:</span><span>₹{viewingBill.subtotal.toFixed(2)}</span></div>
+                  {viewingBill.discountAmount > 0 && <div className="flex justify-between text-red-500"><span>Discount ({viewingBill.discountPercent}%):</span><span>-₹{viewingBill.discountAmount.toFixed(2)}</span></div>}
+                  {viewingBill.gstAmount > 0 && <div className="flex justify-between text-emerald-600"><span>GST ({viewingBill.gstPercent}%):</span><span>+₹{viewingBill.gstAmount.toFixed(2)}</span></div>}
+                  <div className="flex justify-between text-lg font-bold text-slate-900 border-t border-slate-200 mt-2 pt-2">
+                    <span>{effectiveRefundTotal > 0 ? 'Original Total:' : 'Total:'}</span>
+                    <span>₹{viewingBill.total.toFixed(2)}</span>
+                  </div>
+                  {effectiveRefundTotal > 0 && (
+                    <>
+                      <div className="flex justify-between text-sm font-bold text-red-600 pt-1">
+                        <span>
+                          Returned Sale Value{hasDiscount ? ` (after ${viewingBill.discountPercent}% disc.)` : ''}:
+                        </span>
+                        <span>-₹{effectiveRefundTotal.toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between text-base font-bold text-slate-900 border-t border-dashed border-slate-300 pt-1.5 mt-1">
+                        <span>Net Bill Amount:</span>
+                        <span>₹{viewingNetTotal.toFixed(2)}</span>
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
-            
-            <div className="flex gap-2 mt-6">
-              <button onClick={() => setViewingBill(null)} className="flex-1 bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold py-3 rounded-xl transition-colors">Close</button>
-              <button onClick={handleShareReceipt} className="flex-1 bg-[#25D366] hover:bg-[#1ebe5d] text-white font-bold py-3 rounded-xl transition-colors shadow-sm flex items-center justify-center gap-2">
-                <span>💬 WhatsApp</span>
-              </button>
+              
+              <div className="flex gap-2 mt-6">
+                <button onClick={() => setViewingBill(null)} className="flex-1 bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold py-3 rounded-xl transition-colors">Close</button>
+                <button onClick={handleShareReceipt} className="flex-1 bg-[#25D366] hover:bg-[#1ebe5d] text-white font-bold py-3 rounded-xl transition-colors shadow-sm flex items-center justify-center gap-2">
+                  <span>💬 WhatsApp</span>
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* FULL PAGE VIEW MODAL OR CONTAINER */}
       {isFullPageView ? (
@@ -691,7 +1131,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
             </div>
           </div>
 
-          {/* Top Filter & Outstanding Banner (Matching Image Reference) */}
+          {/* Top Filter & Outstanding Banner */}
           <div className="flex flex-wrap gap-2 mb-4 shrink-0">
             <div className="relative flex-1 min-w-[200px]">
               <span className="absolute left-3 top-3 text-slate-400">🔍</span>
@@ -733,7 +1173,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
             </button>
           </div>
 
-          {/* Total Outstanding Banner (from reference image) */}
+          {/* Total Outstanding Banner */}
           <div className="bg-[#1e293b] rounded-xl p-4 mb-6 flex justify-between items-center shadow-md">
             <span className="text-slate-200 font-bold text-xs uppercase tracking-widest">
               TOTAL OUTSTANDING
@@ -966,7 +1406,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                       </div>
                     </div>
                     
-                    <div className="bg-white border-2 border-slate-200 p-4 rounded-xl text-center shadow-sm min-w-[160px] w-full md:w-auto shrink-0 relative overflow-hidden">
+                    <div className="bg-white border-2 border-slate-200 p-4 rounded-xl text-center shadow-sm min-w-[180px] w-full md:w-auto shrink-0 relative overflow-hidden">
                       {selectedCustomer.creditDue > 0 && (
                         <div className={`absolute top-0 left-0 w-full h-1.5 ${getCustomerStatus(selectedCustomer).bg.replace('50', '400')}`}></div>
                       )}
@@ -974,6 +1414,21 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                       <p className={`text-2xl font-bold ${selectedCustomer.creditDue > 0 ? getCustomerStatus(selectedCustomer).text : 'text-emerald-500'}`}>
                         ₹{selectedCustomer.creditDue.toFixed(2)}
                       </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreditModalTab('all');
+                          setShowCustomerCreditModal(true);
+                        }}
+                        className="mt-2.5 w-full bg-orange-50 hover:bg-orange-100 text-orange-700 border border-orange-200 text-xs font-bold py-1.5 px-3 rounded-lg transition-colors flex items-center justify-center gap-1.5 shadow-xs"
+                      >
+                        <span>📋 View All Credit</span>
+                        {totalCustomerCreditEntries > 0 && (
+                          <span className="bg-orange-600 text-white text-[10px] px-1.5 py-0.2 rounded-full">
+                            {totalCustomerCreditEntries}
+                          </span>
+                        )}
+                      </button>
                     </div>
 
                   </div>
@@ -1118,35 +1573,60 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                       <p className="text-slate-400 text-sm">No recorded system purchases.</p>
                     ) : (
                       <div className="space-y-4">
-                        {customerBills.map(bill => (
-                          <div 
-                            key={bill.id} 
-                            onClick={() => setViewingBill(bill)}
-                            className="bg-white border border-slate-200 p-4 rounded-xl hover:shadow-md hover:border-blue-400 cursor-pointer transition-all group"
-                          >
-                            <div className="flex justify-between items-center mb-2">
-                              <div>
-                                <span className="font-bold text-blue-600 mr-3 group-hover:underline">#{bill.id}</span>
-                                <span className="text-sm text-slate-500 block sm:inline">{bill.date}</span>
+                        {customerBills.map(bill => {
+                          const multi = isMultiBill(bill);
+                          const splitEntries = getMultiSplitEntries(bill);
+                          const effectiveRefund = getTotalEffectiveRefund(bill);
+                          const hasReturns = effectiveRefund > 0 || bill.items.some((i) => (i.returnedQty || 0) > 0);
+
+                          return (
+                            <div 
+                              key={bill.id} 
+                              onClick={() => setViewingBill(bill)}
+                              className="bg-white border border-slate-200 p-4 rounded-xl hover:shadow-md hover:border-blue-400 cursor-pointer transition-all group"
+                            >
+                              <div className="flex justify-between items-start gap-2 mb-2">
+                                <div>
+                                  <span className="font-bold text-blue-600 mr-3 group-hover:underline">#{bill.id}</span>
+                                  <span className="text-sm text-slate-500 block sm:inline">{bill.date}</span>
+                                </div>
+                                <div className="text-right shrink-0">
+                                  <span className="font-bold text-slate-800 text-lg block">₹{bill.total.toFixed(2)}</span>
+                                  {hasReturns && (
+                                    <span className="inline-block text-[10px] font-bold text-red-600 bg-red-50 border border-red-200 px-2 py-0.5 rounded-full">
+                                      ↩️ Returned: ₹{effectiveRefund.toFixed(2)}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
-                              <span className="font-bold text-slate-800 text-lg">₹{bill.total.toFixed(2)}</span>
-                            </div>
-                            
-                            <div className="flex justify-between items-center mt-3 pt-3 border-t border-slate-100">
-                              <span className={`text-xs font-bold px-2 py-1 rounded-md uppercase tracking-wide ${
-                                bill.paymentMethod === 'Cash' ? 'bg-emerald-100 text-emerald-700' :
-                                bill.paymentMethod === 'Credit' ? 'bg-orange-100 text-orange-700' :
-                                'bg-blue-100 text-blue-700'
-                              }`}>
-                                Paid via {bill.paymentMethod}
-                              </span>
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs text-slate-400 hidden sm:block">{bill.items.length} item(s) purchased</span>
-                                <span className="text-blue-500 font-bold opacity-100 lg:opacity-0 group-hover:opacity-100 transition-opacity text-xs">View Details ➔</span>
+                              
+                              <div className="flex flex-wrap justify-between items-center gap-2 mt-3 pt-3 border-t border-slate-100">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className={`text-xs font-bold px-2 py-1 rounded-md uppercase tracking-wide ${
+                                    bill.paymentMethod === 'Cash' ? 'bg-emerald-100 text-emerald-700' :
+                                    bill.paymentMethod === 'Credit' ? 'bg-orange-100 text-orange-700' :
+                                    multi ? 'bg-indigo-100 text-indigo-700' :
+                                    'bg-blue-100 text-blue-700'
+                                  }`}>
+                                    Paid via {multi ? 'Multi' : bill.paymentMethod}
+                                  </span>
+                                  {splitEntries.map((entry) => (
+                                    <span
+                                      key={entry.label}
+                                      className={`text-[11px] font-bold px-2 py-0.5 rounded border ${entry.badgeClass}`}
+                                    >
+                                      {entry.label}: ₹{entry.amount}
+                                    </span>
+                                  ))}
+                                </div>
+                                <div className="flex items-center gap-2 ml-auto">
+                                  <span className="text-xs text-slate-400 hidden sm:block">{bill.items.length} item(s) purchased</span>
+                                  <span className="text-blue-500 font-bold opacity-100 lg:opacity-0 group-hover:opacity-100 transition-opacity text-xs">View Details ➔</span>
+                                </div>
                               </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>

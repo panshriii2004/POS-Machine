@@ -82,9 +82,9 @@ export default function Login({ users = [], onLogin, onRegister, deviceId, onFor
 
     if (onRegister) {
       onRegister(newUser, shopName);
+    } else {
+      onLogin(newUser);
     }
-
-    onLogin(newUser);
   };
 
   return (

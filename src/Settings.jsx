@@ -1,17 +1,38 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { doc, deleteDoc } from 'firebase/firestore'; 
 import { db } from './firebase'; 
 
-export default function Settings({ storeDetails, setStoreDetails, isSidebarHidden, showSidebar, currentUser, globalUsers, setGlobalUsers, onPlatformLogout }) {
+export default function Settings({ 
+  storeDetails, setStoreDetails, receiptConfig, setReceiptConfig,
+  isSidebarHidden, showSidebar, currentUser, globalUsers, setGlobalUsers, onPlatformLogout 
+}) {
   const [name, setName] = useState(storeDetails?.name || '');
   const [phone, setPhone] = useState(storeDetails?.phone || '');
-  const [email, setEmail] = useState(storeDetails?.email || ''); // 🔥 Added Email State
+  const [email, setEmail] = useState(storeDetails?.email || '');
   const [address, setAddress] = useState(storeDetails?.address || '');
   const [gstNo, setGstNo] = useState(storeDetails?.gstNo || '');
 
+  useEffect(() => {
+    if (storeDetails) {
+      setName(storeDetails.name || '');
+      setPhone(storeDetails.phone || '');
+      setEmail(storeDetails.email || '');
+      setAddress(storeDetails.address || '');
+      setGstNo(storeDetails.gstNo || '');
+    }
+  }, [storeDetails]);
+
   const handleSave = (e) => {
     e.preventDefault();
-    setStoreDetails({ name, phone, email, address, gstNo }); // 🔥 Saving email
+    setStoreDetails({ name, phone, email, address, gstNo });
+    
+    if (setReceiptConfig) {
+      setReceiptConfig(prev => ({
+        ...prev,
+        headerText: name
+      }));
+    }
+
     alert("Store details updated successfully!");
   };
 
@@ -90,7 +111,6 @@ export default function Settings({ storeDetails, setStoreDetails, isSidebarHidde
             <label className="block text-xs font-bold text-slate-500 uppercase tracking-wide mb-2">Phone Number</label>
             <input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} className="w-full p-3 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50" />
           </div>
-          {/* 🔥 ADDED EMAIL FIELD */}
           <div>
             <label className="block text-xs font-bold text-slate-500 uppercase tracking-wide mb-2">Business Email</label>
             <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full p-3 border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50" placeholder="store@example.com" />

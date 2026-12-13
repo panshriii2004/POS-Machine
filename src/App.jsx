@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { doc, onSnapshot, setDoc, getDoc } from 'firebase/firestore';
-import { db } from './firebase'; 
+import { db } from './firebase';
+import { getDeviceId } from './utils/device';
 
 import Login from './Login';
 import Team from './Team';
@@ -13,16 +14,6 @@ import Hardware from './Hardware';
 import Reports from './Reports';
 import Purchases from './Purchases';
 import Customers from './Customers'; 
-
-// Persistent unique ID for this specific browser
-export const getDeviceId = () => {
-  let deviceId = localStorage.getItem('local_device_id');
-  if (!deviceId) {
-    deviceId = 'device_' + Math.random().toString(36).substr(2, 9);
-    localStorage.setItem('local_device_id', deviceId);
-  }
-  return deviceId;
-};
 
 // Default Data 
 const initialProducts = [{ id: 1, name: 'Sample Item', price: 100, stock: 50, barcode: '123456789' }];
@@ -37,14 +28,18 @@ const defaultCarts = [{ id: Date.now(), title: 'Cart 1', invoice: [], customerNa
 function useCloudState(collectionName, docName, defaultValue) {
   const [state, setState] = useState(defaultValue);
   const [isLoaded, setIsLoaded] = useState(false);
+  const stateRef = useRef(defaultValue);
 
   useEffect(() => {
     const unsub = onSnapshot(doc(db, collectionName, docName), (docSnap) => {
       if (docSnap.exists()) {
-        setState(docSnap.data().data);
+        const cloudData = docSnap.data().data;
+        stateRef.current = cloudData;
+        setState(cloudData);
       } else {
         setDoc(doc(db, collectionName, docName), { data: defaultValue })
           .catch(err => console.error(`❌ FIREBASE BLOCKED CREATING ${collectionName}:`, err));
+        stateRef.current = defaultValue;
         setState(defaultValue);
       }
       setIsLoaded(true);
@@ -54,7 +49,9 @@ function useCloudState(collectionName, docName, defaultValue) {
   }, [collectionName, docName]);
 
   const setCloudState = (newValue) => {
-    const resolvedValue = typeof newValue === 'function' ? newValue(state) : newValue;
+    const rawResolved = typeof newValue === 'function' ? newValue(stateRef.current) : newValue;
+    const resolvedValue = JSON.parse(JSON.stringify(rawResolved));
+    stateRef.current = resolvedValue;
     setState(resolvedValue); 
     setDoc(doc(db, collectionName, docName), { data: resolvedValue })
       .catch(err => console.error(`❌ FIREBASE BLOCKED SAVING TO ${collectionName}:`, err));
@@ -87,6 +84,7 @@ function MainPOS({ currentUser, onPlatformLogout, globalUsers, setGlobalUsers })
 
   const [receiptConfig, setReceiptConfig, receiptConfigLoaded] = useCloudState(dbFolder, "pos_receipt_config", {
     headerText: currentUser.shopName || 'STOREFRONT POS',
+    printMethod: 'graphics',
     printerFont: 'A', 
     shopNo: '', showShopNo: false, 
     showEmail: true, showPhone: true, showGst: true,
@@ -104,12 +102,34 @@ function MainPOS({ currentUser, onPlatformLogout, globalUsers, setGlobalUsers })
   const [printCharacteristic, setPrintCharacteristic] = useState(null);
   const [bluetoothPrinterName, setBluetoothPrinterName] = useState('');
 
+  // Sync updated storeDetails.name back to globalUsers and localStorage cache
+  useEffect(() => {
+    if (storeLoaded && storeDetails?.name) {
+      localStorage.setItem('cached_shop_name', storeDetails.name);
+
+      const needsGlobalSync = globalUsers.some(
+        (u) =>
+          (u.dbFolder === dbFolder || u.username === currentUser.username) &&
+          u.shopName !== storeDetails.name
+      );
+
+      if (needsGlobalSync) {
+        const updatedUsers = globalUsers.map((u) =>
+          u.dbFolder === dbFolder || u.username === currentUser.username
+            ? { ...u, shopName: storeDetails.name }
+            : u
+        );
+        setGlobalUsers(updatedUsers);
+      }
+    }
+  }, [storeLoaded, storeDetails?.name, dbFolder, currentUser.username, globalUsers, setGlobalUsers]);
+
   // Protect the session: Kick user out if someone else logs into their account
   useEffect(() => {
     if (globalUsers.length > 0) {
       const foundUser = globalUsers.find(u => u.username === currentUser.username);
       if (!foundUser || foundUser.activeDeviceId !== getDeviceId()) {
-        onPlatformLogout(true); // pass true for "forced" logout
+        onPlatformLogout(true);
       }
     }
   }, [globalUsers, currentUser.username, onPlatformLogout]);
@@ -127,10 +147,11 @@ function MainPOS({ currentUser, onPlatformLogout, globalUsers, setGlobalUsers })
   const isEverythingLoaded = productsLoaded && billsLoaded && purchasesLoaded && storeLoaded && cartsLoaded && usersLoaded && customersLoaded && staffLoaded && receiptConfigLoaded;
   
   if (!isEverythingLoaded) {
+    const loadingShopName = localStorage.getItem('cached_shop_name') || currentUser.shopName;
     return (
       <div className="h-screen w-full flex flex-col items-center justify-center bg-slate-900 text-white font-sans">
         <div className="w-16 h-16 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mb-4"></div>
-        <h2 className="text-xl font-bold tracking-widest uppercase text-slate-300">Loading {currentUser.shopName}... ☁️</h2>
+        <h2 className="text-xl font-bold tracking-widest uppercase text-slate-300">Loading {loadingShopName}... ☁️</h2>
       </div>
     );
   }
@@ -228,12 +249,12 @@ function MainPOS({ currentUser, onPlatformLogout, globalUsers, setGlobalUsers })
         {activeTab === 'POS' && activeCartId && <Dashboard receiptConfig={receiptConfig} printCharacteristic={printCharacteristic} isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} currentUser={currentUser} products={products} setProducts={setProducts} billHistory={billHistory} setBillHistory={setBillHistory} storeDetails={storeDetails} printerSize={printerSize} carts={carts} setCarts={setCarts} activeCartId={activeCartId} setActiveCartId={setActiveCartId} customers={localCustomers} setCustomers={setLocalCustomers} />}
         {activeTab === 'INVENTORY' && <Inventory isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} products={products} setProducts={setProducts} storeDetails={storeDetails} />}
         {activeTab === 'PURCHASES' && <Purchases isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} products={products} setProducts={setProducts} purchaseHistory={purchaseHistory} setPurchaseHistory={setPurchaseHistory} />}
-        {activeTab === 'HISTORY' && <History isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} currentUser={currentUser} billHistory={billHistory} setBillHistory={setBillHistory} products={products} setProducts={setProducts} setActiveTab={setActiveTab} carts={carts} setCarts={setCarts} setActiveCartId={setActiveCartId} />}
+        {activeTab === 'HISTORY' && <History printCharacteristic={printCharacteristic} printerSize={printerSize} receiptConfig={receiptConfig} storeDetails={storeDetails} isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} currentUser={currentUser} billHistory={billHistory} setBillHistory={setBillHistory} products={products} setProducts={setProducts} setActiveTab={setActiveTab} carts={carts} setCarts={setCarts} setActiveCartId={setActiveCartId} />}
         {activeTab === 'CUSTOMERS' && <Customers isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} currentUser={currentUser} customers={localCustomers} setCustomers={setLocalCustomers} billHistory={billHistory} storeDetails={storeDetails} />}
         {activeTab === 'REPORTS' && <Reports isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} billHistory={billHistory} />}
         {activeTab === 'TEAM' && <Team isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} users={localUsers} setUsers={handleTeamUpdate} globalUsers={globalUsers} />}
         {activeTab === 'STAFF' && <Staff isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} staffList={localStaff} setStaffList={setLocalStaff} />}
-        {activeTab === 'SETTINGS' && <Settings isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} storeDetails={storeDetails} setStoreDetails={setStoreDetails} currentUser={currentUser} globalUsers={globalUsers} setGlobalUsers={setGlobalUsers} onPlatformLogout={onPlatformLogout} />}
+        {activeTab === 'SETTINGS' && <Settings isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} storeDetails={storeDetails} setStoreDetails={setStoreDetails} receiptConfig={receiptConfig} setReceiptConfig={setReceiptConfig} currentUser={currentUser} globalUsers={globalUsers} setGlobalUsers={setGlobalUsers} onPlatformLogout={onPlatformLogout} />}
         {activeTab === 'HARDWARE' && <Hardware receiptConfig={receiptConfig} setReceiptConfig={setReceiptConfig} printCharacteristic={printCharacteristic} setPrintCharacteristic={setPrintCharacteristic} bluetoothPrinterName={bluetoothPrinterName} setBluetoothPrinterName={setBluetoothPrinterName} isSidebarHidden={sidebarState === 'hidden'} showSidebar={() => setSidebarState('full')} storeDetails={storeDetails} printerSize={printerSize} setPrinterSize={setPrinterSize} />}
       </main>
     </div>
@@ -262,6 +283,16 @@ export default function App() {
     }
   }, [usersLoaded, isCheckingAuth, globalUsers]);
 
+  // Keep currentUser.shopName updated in memory when globalUsers changes
+  useEffect(() => {
+    if (currentUser && usersLoaded) {
+      const latestUser = globalUsers.find(u => u.id === currentUser.id);
+      if (latestUser && latestUser.shopName !== currentUser.shopName) {
+        setCurrentUser(prev => ({ ...prev, shopName: latestUser.shopName }));
+      }
+    }
+  }, [globalUsers, usersLoaded, currentUser]);
+
   if (!usersLoaded || isCheckingAuth) {
     return (
       <div className="h-screen w-full flex items-center justify-center bg-slate-900 text-white font-sans">
@@ -284,6 +315,9 @@ export default function App() {
         onLogin={(user) => {
           const deviceId = getDeviceId();
           localStorage.setItem('auto_login_uid', user.id);
+          if (user.shopName) {
+            localStorage.setItem('cached_shop_name', user.shopName);
+          }
           
           const userExists = globalUsers.some(u => u.id === user.id);
           const targetUser = userExists ? user : { ...user, dbFolder: `shop_${user.username}` };
@@ -304,7 +338,6 @@ export default function App() {
           };
           
           try {
-            // 🔥 Fetch absolute latest users list from Firestore to avoid race condition/overwriting
             const docRef = doc(db, "platform_db", "all_users");
             const docSnap = await getDoc(docRef);
             let currentList = globalUsers.length > 0 ? globalUsers : defaultUsers;
@@ -322,11 +355,11 @@ export default function App() {
               updatedUsers = [...currentList, userWithDB];
             }
 
-            // Save the merged list back to Firestore immediately
             await setDoc(docRef, { data: updatedUsers });
 
             setGlobalUsers(updatedUsers); 
             localStorage.setItem('auto_login_uid', userWithDB.id);
+            localStorage.setItem('cached_shop_name', userWithDB.shopName);
             setCurrentUser(userWithDB);
           } catch (error) {
             console.error("❌ Cloud registration error:", error);
@@ -342,6 +375,7 @@ export default function App() {
       currentUser={currentUser} 
       onPlatformLogout={(force = false) => {
         localStorage.removeItem('auto_login_uid');
+        localStorage.removeItem('cached_shop_name');
         if (!force) {
           const updatedUsers = globalUsers.map(u => 
             u.id === currentUser.id ? { ...u, activeDeviceId: null } : u
