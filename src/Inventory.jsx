@@ -1,11 +1,81 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import Barcode from 'react-barcode';
 import { useReactToPrint } from 'react-to-print';
 import * as XLSX from 'xlsx';
-import Tesseract from 'tesseract.js';
 import { Html5QrcodeScanner } from 'html5-qrcode';
 
-const CATEGORIES = ['Saree', 'Jeans', 'T-Shirt', 'Shirt', 'Kurta', 'Trouser', 'Other'];
+const PRESET_CATEGORIES = ['Saree', 'Jeans', 'T-Shirt', 'Shirt', 'Kurta', 'Trouser'];
+const CATEGORIES = [...PRESET_CATEGORIES, 'Other'];
+
+const BASE_MEASURE_OPTIONS = [
+  { value: 'pcs', label: 'pcs' },
+  { value: 'meters', label: 'meters' },
+  { value: 'weights', label: 'weights' },
+  { value: 'packets', label: 'packets' },
+  { value: 'box', label: 'box' },
+];
+const BUILTIN_NORMALIZED_UNITS = new Set(['pcs', 'met', 'pkt', 'box', 'kg', 'gram']);
+
+const CUSTOM_CATEGORIES_KEY = 'pos_custom_categories';
+const CUSTOM_MEASURES_KEY = 'pos_custom_measures';
+const HIDDEN_CATEGORIES_KEY = 'pos_hidden_categories';
+const HIDDEN_MEASURES_KEY = 'pos_hidden_measures';
+
+const loadStoredList = (storageKey) => {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed)
+      ? parsed.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+  } catch {
+    return [];
+  }
+};
+
+const saveStoredList = (storageKey, list) => {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(list));
+  } catch {}
+};
+
+const roundQty = (val) => Math.round((Number(val) || 0) * 1000) / 1000;
+
+const formatStockQty = (val) => {
+  const num = roundQty(val);
+  return String(num);
+};
+
+const formatMeasureUnit = (rawMeasure) => {
+  const trimmed = String(rawMeasure || '').trim();
+  if (!trimmed) return 'pcs';
+  const lower = trimmed.toLowerCase();
+  if (lower === 'pcs' || lower === 'pc' || lower === 'piece' || lower === 'pieces') return 'pcs';
+  if (lower === 'meters' || lower === 'meter' || lower === 'met' || lower === 'mtr' || lower === 'm') return 'met';
+  if (lower === 'packets' || lower === 'packet' || lower === 'pkt' || lower === 'pkts') return 'pkt';
+  if (lower === 'box' || lower === 'boxes') return 'box';
+  if (lower === 'weights' || lower === 'weight') return 'kg';
+  return trimmed;
+};
+
+const getMeasureFormState = (storedMeasure, knownCustomMeasures = [], availableOptionValues = null) => {
+  const unit = formatMeasureUnit(storedMeasure);
+  const lower = unit.toLowerCase();
+  const isAllowed = (val) => !availableOptionValues || availableOptionValues.has(val);
+
+  if (lower === 'pcs' && isAllowed('pcs')) return { type: 'pcs', weightUnit: 'kg', custom: '' };
+  if (lower === 'met' && isAllowed('meters')) return { type: 'meters', weightUnit: 'kg', custom: '' };
+  if (lower === 'pkt' && isAllowed('packets')) return { type: 'packets', weightUnit: 'kg', custom: '' };
+  if (lower === 'box' && isAllowed('box')) return { type: 'box', weightUnit: 'kg', custom: '' };
+  if ((lower === 'kg' || lower === 'gram' || lower === 'grams' || lower === 'gm') && isAllowed('weights')) {
+    return { type: 'weights', weightUnit: lower === 'gm' || lower === 'grams' ? 'gram' : lower, custom: '' };
+  }
+  const matchedCustom = knownCustomMeasures.find((m) => m.toLowerCase() === lower);
+  if (matchedCustom && isAllowed(matchedCustom)) {
+    return { type: matchedCustom, weightUnit: 'kg', custom: '' };
+  }
+  return { type: 'other', weightUnit: 'kg', custom: unit };
+};
 
 const NAME_HEADER_KEYWORDS = [
   'product name', 'item name', 'particulars', 'item description', 'description',
@@ -24,9 +94,8 @@ const SALE_HEADER_KEYWORDS = [
 ];
 const MRP_HEADER_KEYWORDS = ['mrp', 'max retail'];
 const CATEGORY_HEADER_KEYWORDS = ['category', 'type', 'group', 'dept'];
+const MEASURE_HEADER_KEYWORDS = ['measure', 'unit', 'uom'];
 const BARCODE_HEADER_KEYWORDS = ['barcode', 'ean', 'upc', 'sku', 'item code', 'product code'];
-
-const FOOTER_STOP_REGEX = /^(add\s*:|less\s*:|sub\s*total|grand\s*total|total\b|net\s*amount|bill\s*amount|taxable\s*amt|tax\s*rate|bank\s*details|remarks\b|rupees\s+|amount\s+in\s+words|terms\s*&?\s*conditions|e\.?\s*&?\s*o\.?\s*e|receiver'?s?\s+sign|authorized\s+sign|authorised\s+sign|for\s+)/i;
 
 const METADATA_NOISE_REGEX = /(sub\s*total|grand\s*total|\btotal\b|net\s*amount|bill\s*amount|\bremarks\b|\brupees\b|\btax\b|cgst|sgst|igst|\bgst\b|gstin|\buin\b|\bpan\b|\bcin\b|freight|forwarding|rounded\s*off|\bdiscount\b|round\s*off|balance|payable|invoice|bill\s*no|inv\s*no|inv\s*date|invdate|\bdated?\b|\btel\b|\bmob\b|phone|mobile|address|place\s*of\s*supply|reverse\s*charge|gr\/?rr|transport|vehicle\s*no|\bstation\b|party\s*details|description\s*of\s*goods|hsn\/?sac|thank\s*you|terms|debit\s*memo|credit\s*note|bill\s*of\s*supply|tax\s*invoice|cash\s*memo|estimate|challan|\boriginal\b|\bduplicate\b|^to\b|chitranjan\s*cloth)/i;
 
@@ -36,9 +105,10 @@ const unavailableVisionModels = new Set();
 const rateLimitedVisionModels = new Map();
 
 const VISION_CANDIDATE_MODELS = [
-  'gemini-3.8-flash',
+  'gemini-2.5-flash',
   'gemini-3-flash-preview',
   'gemini-2.5-flash-lite',
+  'gemini-3.8-flash',
 ];
 
 const getActiveVisionModels = () => {
@@ -50,16 +120,39 @@ const getActiveVisionModels = () => {
   });
 };
 
+const getSoonestCooldownMs = () => {
+  const now = Date.now();
+  let minWait = Infinity;
+  for (const model of VISION_CANDIDATE_MODELS) {
+    if (unavailableVisionModels.has(model)) continue;
+    const until = rateLimitedVisionModels.get(model) || 0;
+    if (until > now) {
+      minWait = Math.min(minWait, until - now);
+    }
+  }
+  return Number.isFinite(minWait) ? minWait : 0;
+};
+
 const parseNumericCell = (val) => {
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
   if (val === null || val === undefined) return 0;
   const cleaned = String(val)
     .replace(/,/g, '')
     .replace(/₹|rs\.?|inr/gi, '')
-    .replace(/\/?\s*\b(pc|pcs|pieces|nos|units|mtr|meter|kg|gm|set|pair)s?\.?\b/gi, '')
+    .replace(/\/?\s*\b(pc|pcs|pieces|nos|units|mtr|meter|met|kg|gm|gram|set|pair|pkt|box)s?\.?\b/gi, '')
     .trim();
   const match = cleaned.match(/-?\d+(\.\d+)?/);
   return match ? parseFloat(match[0]) : 0;
+};
+
+const detectUnitFromCell = (val) => {
+  const str = String(val || '').toLowerCase();
+  if (/\b(mtr|meter|meters|met)\b/.test(str)) return 'met';
+  if (/\b(gram|grams|gm)\b/.test(str)) return 'gram';
+  if (/\b(kg|kgs)\b/.test(str)) return 'kg';
+  if (/\b(pkt|pkts|packet|packets)\b/.test(str)) return 'pkt';
+  if (/\b(box|boxes)\b/.test(str)) return 'box';
+  return 'pcs';
 };
 
 const inferCategoryFromName = (rawName) => {
@@ -73,11 +166,13 @@ const inferCategoryFromName = (rawName) => {
   return 'Other';
 };
 
-const matchCategory = (rawCat, fallbackName = '') => {
+const matchCategory = (rawCat, fallbackName = '', availablePresets = PRESET_CATEGORIES) => {
   if (!rawCat) return inferCategoryFromName(fallbackName);
-  const normalized = String(rawCat).trim().toLowerCase();
-  const found = CATEGORIES.find((c) => c.toLowerCase() === normalized);
-  return found || inferCategoryFromName(fallbackName);
+  const trimmed = String(rawCat).trim();
+  if (!trimmed) return inferCategoryFromName(fallbackName);
+  const normalized = trimmed.toLowerCase();
+  const found = availablePresets.find((c) => c.toLowerCase() === normalized);
+  return found || trimmed;
 };
 
 const generateUniqueBarcode = (usedSet, seedOffset = 0) => {
@@ -112,7 +207,7 @@ const findColumnIndex = (headers, includeList, excludeList = []) => {
   return -1;
 };
 
-const parseExcelRowsToItems = (rows2D, existingProducts = []) => {
+const parseExcelRowsToItems = (rows2D, existingProducts = [], availablePresets = PRESET_CATEGORIES) => {
   const usedBarcodes = new Set(
     existingProducts.map((p) => String(p.barcode || '').trim()).filter(Boolean)
   );
@@ -150,6 +245,7 @@ const parseExcelRowsToItems = (rows2D, existingProducts = []) => {
     if (saleCol === purchaseCol) saleCol = -1;
     const mrpCol = findColumnIndex(headers, MRP_HEADER_KEYWORDS);
     const categoryCol = findColumnIndex(headers, CATEGORY_HEADER_KEYWORDS);
+    const measureCol = findColumnIndex(headers, MEASURE_HEADER_KEYWORDS);
     const barcodeCol = findColumnIndex(headers, BARCODE_HEADER_KEYWORDS);
 
     for (let i = headerRowIdx + 1; i < nonEmptyRows.length; i++) {
@@ -158,10 +254,16 @@ const parseExcelRowsToItems = (rows2D, existingProducts = []) => {
       if (!rawName || METADATA_NOISE_REGEX.test(rawName)) continue;
       if (/^\d+(\.\d+)?$/.test(rawName)) continue;
 
-      const qtyVal = qtyCol !== -1 ? Math.max(0, Math.round(parseNumericCell(row[qtyCol]))) : 0;
+      const qtyVal = qtyCol !== -1 ? Math.max(0, roundQty(parseNumericCell(row[qtyCol]))) : 0;
       const purchaseVal = purchaseCol !== -1 ? Math.max(0, parseNumericCell(row[purchaseCol])) : 0;
       const saleVal = saleCol !== -1 ? Math.max(0, parseNumericCell(row[saleCol])) : 0;
       const mrpVal = mrpCol !== -1 ? Math.max(0, parseNumericCell(row[mrpCol])) : 0;
+      const measureVal =
+        measureCol !== -1 && String(row[measureCol] || '').trim()
+          ? formatMeasureUnit(row[measureCol])
+          : qtyCol !== -1
+          ? detectUnitFromCell(row[qtyCol])
+          : 'pcs';
 
       let barcodeVal = barcodeCol !== -1 ? String(row[barcodeCol] || '').trim() : '';
       if (!barcodeVal || usedBarcodes.has(barcodeVal)) {
@@ -173,7 +275,11 @@ const parseExcelRowsToItems = (rows2D, existingProducts = []) => {
       extracted.push({
         tempId: `${Date.now()}_${i}`,
         name: rawName,
-        category: categoryCol !== -1 ? matchCategory(row[categoryCol], rawName) : inferCategoryFromName(rawName),
+        category:
+          categoryCol !== -1
+            ? matchCategory(row[categoryCol], rawName, availablePresets)
+            : inferCategoryFromName(rawName),
+        measure: measureVal,
         stock: qtyVal,
         purchasePrice: purchaseVal,
         price: saleVal,
@@ -185,6 +291,7 @@ const parseExcelRowsToItems = (rows2D, existingProducts = []) => {
     nonEmptyRows.forEach((row, i) => {
       const textCells = [];
       const numCells = [];
+      let detectedMeasure = 'pcs';
 
       row.forEach((cell, colIdx) => {
         const str = String(cell || '').trim();
@@ -192,9 +299,12 @@ const parseExcelRowsToItems = (rows2D, existingProducts = []) => {
         if (colIdx === 0 && /^\d{1,3}\.?$/.test(str)) return;
         const num = parseNumericCell(str);
         const hasLetters = /[a-zA-Z\u0900-\u097F]/.test(str);
-        const isUnitNumber = /^\d+(\.\d+)?\s*\/?\s*(pc|pcs|pieces|nos|units|mtr|kg|gm|set|pair)s?\.?$/i.test(str);
+        const isUnitNumber = /^\d+(\.\d+)?\s*\/?\s*(pc|pcs|pieces|nos|units|mtr|meter|met|kg|gm|gram|set|pair|pkt|box)s?\.?$/i.test(str);
 
         if (!hasLetters || isUnitNumber) {
+          if (numCells.length === 0 && isUnitNumber) {
+            detectedMeasure = detectUnitFromCell(str);
+          }
           numCells.push(num);
         } else {
           textCells.push(str);
@@ -208,9 +318,9 @@ const parseExcelRowsToItems = (rows2D, existingProducts = []) => {
       let purchaseVal = 0;
 
       if (numCells.length === 1) {
-        qtyVal = Math.max(0, Math.round(numCells[0]));
+        qtyVal = Math.max(0, roundQty(numCells[0]));
       } else if (numCells.length >= 2) {
-        qtyVal = Math.max(0, Math.round(numCells[0]));
+        qtyVal = Math.max(0, roundQty(numCells[0]));
         purchaseVal = Math.max(0, numCells[1]);
       }
 
@@ -218,6 +328,7 @@ const parseExcelRowsToItems = (rows2D, existingProducts = []) => {
         tempId: `${Date.now()}_${i}`,
         name: rawName,
         category: inferCategoryFromName(rawName),
+        measure: detectedMeasure,
         stock: qtyVal,
         purchasePrice: purchaseVal,
         price: 0,
@@ -230,7 +341,7 @@ const parseExcelRowsToItems = (rows2D, existingProducts = []) => {
   return extracted;
 };
 
-// --- IMAGE TO EXCEL CONVERSION HELPERS ---
+// --- AI VISION IMAGE TO EXCEL CONVERSION HELPERS ---
 
 const getExcelColumnLetter = (colIndex) => {
   let label = '';
@@ -242,469 +353,6 @@ const getExcelColumnLetter = (colIndex) => {
   return label;
 };
 
-const preprocessReceiptCanvas = (file) =>
-  new Promise((resolve) => {
-    const img = new Image();
-    const objectUrl = URL.createObjectURL(file);
-
-    img.onload = () => {
-      try {
-        if (!img.width || !img.height || img.width < 40 || img.height < 40) {
-          URL.revokeObjectURL(objectUrl);
-          resolve(null);
-          return;
-        }
-
-        const probeMax = 600;
-        const probeScale = Math.min(1, probeMax / Math.max(img.width, img.height));
-        const probeW = Math.max(1, Math.round(img.width * probeScale));
-        const probeH = Math.max(1, Math.round(img.height * probeScale));
-
-        const probeCanvas = document.createElement('canvas');
-        probeCanvas.width = probeW;
-        probeCanvas.height = probeH;
-        const probeCtx = probeCanvas.getContext('2d');
-        probeCtx.drawImage(img, 0, 0, probeW, probeH);
-        const probeData = probeCtx.getImageData(0, 0, probeW, probeH).data;
-
-        let minX = probeW;
-        let minY = probeH;
-        let maxX = 0;
-        let maxY = 0;
-        let brightPixels = 0;
-
-        for (let y = 0; y < probeH; y++) {
-          for (let x = 0; x < probeW; x++) {
-            const idx = (y * probeW + x) * 4;
-            const lum = 0.299 * probeData[idx] + 0.587 * probeData[idx + 1] + 0.114 * probeData[idx + 2];
-            if (lum > 155) {
-              brightPixels++;
-              if (x < minX) minX = x;
-              if (x > maxX) maxX = x;
-              if (y < minY) minY = y;
-              if (y > maxY) maxY = y;
-            }
-          }
-        }
-
-        let cropX = 0;
-        let cropY = 0;
-        let cropW = img.width;
-        let cropH = img.height;
-
-        const brightRatio = brightPixels / (probeW * probeH);
-        if (brightRatio > 0.18 && brightRatio < 0.92 && maxX > minX + 60 && maxY > minY + 60) {
-          const pad = 12;
-          cropX = Math.max(0, Math.floor((minX - pad) / probeScale));
-          cropY = Math.max(0, Math.floor((minY - pad) / probeScale));
-          cropW = Math.min(img.width - cropX, Math.ceil((maxX - minX + pad * 2) / probeScale));
-          cropH = Math.min(img.height - cropY, Math.ceil((maxY - minY + pad * 2) / probeScale));
-        }
-
-        if (cropW < 100 || cropH < 100) {
-          cropX = 0;
-          cropY = 0;
-          cropW = img.width;
-          cropH = img.height;
-        }
-
-        const maxDim = Math.max(cropW, cropH);
-        let scale = 1;
-        if (maxDim > 1800) {
-          scale = 1800 / maxDim;
-        } else if (maxDim < 1100) {
-          scale = Math.min(2.2, 1500 / Math.max(1, maxDim));
-        }
-
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(600, Math.round(cropW * scale));
-        canvas.height = Math.max(400, Math.round(cropH * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          URL.revokeObjectURL(objectUrl);
-          resolve(null);
-          return;
-        }
-
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, canvas.width, canvas.height);
-
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const data = imageData.data;
-        const contrast = 1.25;
-        const intercept = 128 * (1 - contrast);
-
-        for (let i = 0; i < data.length; i += 4) {
-          const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-          const adjusted = Math.min(255, Math.max(0, gray * contrast + intercept));
-          data[i] = adjusted;
-          data[i + 1] = adjusted;
-          data[i + 2] = adjusted;
-        }
-
-        ctx.putImageData(imageData, 0, 0);
-        URL.revokeObjectURL(objectUrl);
-        resolve(canvas);
-      } catch (err) {
-        URL.revokeObjectURL(objectUrl);
-        resolve(null);
-      }
-    };
-
-    img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      resolve(null);
-    };
-
-    img.src = objectUrl;
-  });
-
-const normalizeHeaderToken = (txt) =>
-  String(txt || '')
-    .replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, '')
-    .replace(/\./g, '')
-    .toLowerCase();
-
-const groupWordsIntoRows = (words) => {
-  const validWords = (words || [])
-    .filter((w) => w && String(w.text || '').trim() !== '' && w.bbox)
-    .map((w) => ({
-      text: String(w.text).trim(),
-      norm: normalizeHeaderToken(w.text),
-      x0: w.bbox.x0,
-      x1: w.bbox.x1,
-      xMid: (w.bbox.x0 + w.bbox.x1) / 2,
-      yMid: (w.bbox.y0 + w.bbox.y1) / 2,
-      height: Math.max(8, w.bbox.y1 - w.bbox.y0),
-    }))
-    .sort((a, b) => a.yMid - b.yMid);
-
-  const rowBuckets = [];
-  validWords.forEach((word) => {
-    const tolerance = Math.max(14, word.height * 0.75);
-    const bucket = rowBuckets.find((b) => Math.abs(b.yAvg - word.yMid) <= tolerance);
-    if (bucket) {
-      bucket.words.push(word);
-      bucket.yAvg =
-        bucket.words.reduce((sum, item) => sum + item.yMid, 0) / bucket.words.length;
-    } else {
-      rowBuckets.push({ yAvg: word.yMid, words: [word] });
-    }
-  });
-
-  return rowBuckets
-    .sort((a, b) => a.yAvg - b.yAvg)
-    .map((b) => ({
-      yAvg: b.yAvg,
-      words: b.words.sort((a, b) => a.x0 - b.x0),
-      text: b.words
-        .sort((a, b) => a.x0 - b.x0)
-        .map((w) => w.text)
-        .join(' '),
-    }));
-};
-
-const cleanCellProductName = (raw) => {
-  let cleaned = String(raw || '')
-    .replace(/[|¦_]+/g, ' ')
-    .replace(/^\d{1,3}\s*[.):\-]\s+/, '')
-    .replace(/^\d{1,3}\s+(?=[a-zA-Z\u0900-\u097F]{2,})/, '')
-    .replace(/\/?\s*\b(pc|pcs|pieces|nos|units|mtr|meter|kg|gm|set|pair)s?\.?\b/gi, ' ')
-    .replace(/[^a-zA-Z0-9\u0900-\u097F\s&/()-]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .replace(/^[\s\-–—:./]+|[\s\-–—:./]+$/g, '')
-    .trim();
-
-  const parts = cleaned.split(/\s+/);
-  if (parts.length >= 3) {
-    const last = parts[parts.length - 1];
-    if (/^[a-zA-Z]{1,2}$/.test(last) && !/^(xl|xs|sm|md|lg|pc|no)$/i.test(last)) {
-      parts.pop();
-      cleaned = parts.join(' ');
-    }
-  }
-  return cleaned;
-};
-
-const isValidTableProductName = (name, storeName = '') => {
-  const clean = String(name || '').trim();
-  if (clean.length < 3) return false;
-  if (METADATA_NOISE_REGEX.test(clean)) return false;
-
-  if (storeName) {
-    const storePrefix = String(storeName).trim().toLowerCase().slice(0, 12);
-    if (storePrefix.length >= 5 && clean.toLowerCase().includes(storePrefix)) {
-      return false;
-    }
-  }
-
-  const realWords = clean.match(/[a-zA-Z\u0900-\u097F]{3,}/g) || [];
-  if (realWords.length === 0) return false;
-
-  const tokens = clean.split(/\s+/);
-  const tinyTokens = tokens.filter((t) => t.length <= 2);
-  if (tokens.length >= 2 && tinyTokens.length / tokens.length > 0.5) return false;
-
-  return true;
-};
-
-const scoreTableHeaderRow = (row) => {
-  const norms = row.words.map((w) => w.norm).filter(Boolean);
-  let score = 0;
-  if (norms.some((t) => /^(partic|descrip|goods|product|item|items|name)/.test(t))) score += 3;
-  if (norms.some((t) => /^(qty|oty|quant|pcs|nos)$/.test(t))) score += 3;
-  if (norms.some((t) => /^(rate|price|cost)$/.test(t))) score += 2;
-  if (norms.some((t) => /^(amount|amt|total)$/.test(t))) score += 2;
-  if (norms.some((t) => /^(hsn|sac|hsnsac)/.test(t))) score += 2;
-  if (norms.some((t) => /^(sr|sn|sno|sl)$/.test(t))) score += 1;
-  return score;
-};
-
-const resolveNumbersToQtyAndPrice = (nums, explicitQty = null) => {
-  let cleanNums = nums.filter((n) => !(Number.isInteger(n) && n >= 1000 && n <= 99999999 && n % 10 !== 0));
-  if (cleanNums.length === 0) cleanNums = [...nums];
-
-  if (cleanNums.length >= 3) {
-    for (let qIdx = 0; qIdx < cleanNums.length - 2; qIdx++) {
-      const qCand = cleanNums[qIdx];
-      if (!Number.isInteger(qCand) || qCand <= 0 || qCand >= 10000) continue;
-      for (let rIdx = qIdx + 1; rIdx < cleanNums.length - 1; rIdx++) {
-        const rCand = cleanNums[rIdx];
-        const aCand = cleanNums[cleanNums.length - 1];
-        if (rCand > 0 && aCand > 0 && Math.abs(qCand * rCand - aCand) <= Math.max(2, aCand * 0.03)) {
-          return { qty: qCand, purchasePrice: rCand, amount: aCand };
-        }
-      }
-    }
-  }
-
-  let qty = explicitQty !== null ? explicitQty : 0;
-  let purchasePrice = 0;
-  let amount = 0;
-
-  if (explicitQty !== null) {
-    qty = explicitQty;
-    if (cleanNums.length >= 2) {
-      const totalCand = cleanNums[cleanNums.length - 1];
-      const rateCand = cleanNums[cleanNums.length - 2];
-      amount = totalCand;
-      if (qty > 0 && Math.abs(qty * rateCand - totalCand) <= Math.max(2, totalCand * 0.03)) {
-        purchasePrice = rateCand;
-      } else if (qty > 0 && totalCand > rateCand * 2 && Math.abs(Math.round(totalCand / qty) - totalCand / qty) < 0.05) {
-        purchasePrice = Math.round((totalCand / qty) * 100) / 100;
-      } else {
-        purchasePrice = rateCand;
-      }
-    } else if (cleanNums.length === 1) {
-      purchasePrice = cleanNums[0];
-      amount = qty * purchasePrice;
-    }
-    return { qty, purchasePrice, amount };
-  }
-
-  if (cleanNums.length >= 3) {
-    const totalCand = cleanNums[cleanNums.length - 1];
-    const rateCand = cleanNums[cleanNums.length - 2];
-    const qtyCand = cleanNums[cleanNums.length - 3];
-    amount = totalCand;
-
-    if (Number.isInteger(qtyCand) && qtyCand > 0 && qtyCand < 10000) {
-      qty = qtyCand;
-      if (Math.abs(qty * rateCand - totalCand) <= Math.max(2, totalCand * 0.03)) {
-        purchasePrice = rateCand;
-      } else if (totalCand > 0 && Math.abs(Math.round(totalCand / qty) - totalCand / qty) < 0.05) {
-        purchasePrice = Math.round((totalCand / qty) * 100) / 100;
-      } else {
-        purchasePrice = rateCand;
-      }
-    } else {
-      qty = Math.max(0, Math.round(cleanNums[0]));
-      purchasePrice = Math.max(0, cleanNums[1]);
-    }
-  } else if (cleanNums.length === 2) {
-    const first = cleanNums[0];
-    const second = cleanNums[1];
-    qty = Math.max(0, Math.round(first));
-    if (qty > 1 && second >= qty * 10 && Math.abs(Math.round(second / qty) - second / qty) < 0.01) {
-      purchasePrice = Math.round((second / qty) * 100) / 100;
-      amount = second;
-    } else {
-      purchasePrice = Math.max(0, second);
-      amount = qty * purchasePrice;
-    }
-  } else if (cleanNums.length === 1) {
-    qty = Math.max(0, Math.round(cleanNums[0]));
-  }
-
-  return { qty, purchasePrice, amount };
-};
-
-const buildExcelRowsFromOcrData = (ocrData, storeName = '') => {
-  const words = Array.isArray(ocrData?.words) ? ocrData.words : [];
-  const rows = groupWordsIntoRows(words);
-
-  let headerRowIdx = -1;
-  let bestScore = 0;
-  rows.forEach((row, idx) => {
-    const score = scoreTableHeaderRow(row);
-    if (score > bestScore && score >= 4) {
-      bestScore = score;
-      headerRowIdx = idx;
-    }
-  });
-
-  const excelRows = [['Product Name', 'Quantity', 'Purchase Price', 'Sale Price', 'MRP', 'Amount']];
-
-  if (headerRowIdx !== -1) {
-    let headerWords = [...rows[headerRowIdx].words];
-    let dataStartIdx = headerRowIdx + 1;
-    if (
-      rows[headerRowIdx + 1] &&
-      Math.abs(rows[headerRowIdx + 1].yAvg - rows[headerRowIdx].yAvg) <= 28 &&
-      scoreTableHeaderRow(rows[headerRowIdx + 1]) >= 2
-    ) {
-      headerWords = [...headerWords, ...rows[headerRowIdx + 1].words].sort((a, b) => a.x0 - b.x0);
-      dataStartIdx = headerRowIdx + 2;
-    }
-
-    const findHeaderWord = (regex) => headerWords.find((w) => regex.test(w.norm));
-    const srWord = findHeaderWord(/^(sr|sn|sno|sl)$/);
-    const nameWord = findHeaderWord(/^(partic|descrip|goods|product|item|items|name)/);
-    const hsnWord = findHeaderWord(/^(hsn|sac|hsnsac)/);
-    const qtyWord = findHeaderWord(/^(qty|oty|quant|pcs|nos)$/);
-    const unitWord = findHeaderWord(/^(unit|units|uom)$/);
-    const rateWord = findHeaderWord(/^(rate|price|cost)$/);
-    const discWord = findHeaderWord(/^(disc|discount)/);
-    const amountWord = findHeaderWord(/^(amount|amt|total)$/);
-
-    if (nameWord && (qtyWord || rateWord || amountWord)) {
-      const srMaxX = srWord ? Math.min(srWord.x1 + 18, (srWord.xMid + nameWord.x0) / 2) : -1;
-      const rightCols = [
-        hsnWord && { key: 'hsn', word: hsnWord },
-        qtyWord && { key: 'qty', word: qtyWord },
-        unitWord && { key: 'unit', word: unitWord },
-        rateWord && { key: 'rate', word: rateWord },
-        discWord && { key: 'disc', word: discWord },
-        amountWord && { key: 'amount', word: amountWord },
-      ]
-        .filter(Boolean)
-        .sort((a, b) => a.word.xMid - b.word.xMid);
-
-      const firstRightColStart = rightCols[0].word.x0 - 30;
-      const colBounds = rightCols.map((col, idx) => {
-        const left = idx === 0 ? firstRightColStart : (rightCols[idx - 1].word.x1 + col.word.x0) / 2;
-        const right =
-          idx === rightCols.length - 1
-            ? Infinity
-            : (col.word.x1 + rightCols[idx + 1].word.x0) / 2;
-        return { key: col.key, left, right };
-      });
-
-      for (let i = dataStartIdx; i < rows.length; i++) {
-        const row = rows[i];
-        const trimmedRowText = row.text.replace(/^[|¦\s]+/, '').trim();
-        if (FOOTER_STOP_REGEX.test(trimmedRowText)) break;
-        if (
-          /\btotal\b/i.test(trimmedRowText) &&
-          !/[a-zA-Z]{3,}/.test(trimmedRowText.replace(/\b(grand|sub)?\s*total\b/gi, ''))
-        ) {
-          break;
-        }
-
-        const nameTokens = [];
-        const colTexts = { hsn: [], qty: [], unit: [], rate: [], disc: [], amount: [] };
-
-        row.words.forEach((w) => {
-          if (srMaxX > 0 && w.xMid <= srMaxX) return;
-          if (w.xMid < firstRightColStart) {
-            if (w.x1 >= firstRightColStart - 22 && w.text.length <= 2) return;
-            nameTokens.push(w.text);
-            return;
-          }
-          const matchedCol = colBounds.find((b) => w.xMid >= b.left && w.xMid < b.right);
-          if (matchedCol) {
-            colTexts[matchedCol.key].push(w.text);
-          }
-        });
-
-        const productName = cleanCellProductName(nameTokens.join(' '));
-        if (!isValidTableProductName(productName, storeName)) continue;
-
-        const qtyVal = Math.max(0, Math.round(parseNumericCell(colTexts.qty.join(' '))));
-        let rateVal = Math.max(0, parseNumericCell(colTexts.rate.join(' ')));
-        const amountVal = Math.max(0, parseNumericCell(colTexts.amount.join(' ')));
-
-        if (rateVal <= 0 && amountVal > 0) {
-          rateVal = qtyVal > 0 ? Math.round((amountVal / qtyVal) * 100) / 100 : amountVal;
-        } else if (
-          qtyVal > 0 &&
-          rateVal > 0 &&
-          amountVal > 0 &&
-          Math.abs(qtyVal * rateVal - amountVal) > Math.max(2, amountVal * 0.05)
-        ) {
-          const derived = amountVal / qtyVal;
-          if (Number.isFinite(derived) && derived > 0 && Math.abs(Math.round(derived) - derived) < 0.05) {
-            rateVal = Math.round(derived * 100) / 100;
-          }
-        }
-
-        if ((qtyVal <= 0 && rateVal <= 0) || qtyVal >= 10000) continue;
-
-        excelRows.push([productName, qtyVal, rateVal, '', '', amountVal || qtyVal * rateVal]);
-      }
-
-      if (excelRows.length > 1) return excelRows;
-    }
-  }
-
-  const fallbackLines = rows.length > 0 ? rows.map((r) => r.text) : String(ocrData?.text || '').split('\n');
-  const startIdx = headerRowIdx !== -1 ? headerRowIdx + 1 : 0;
-
-  for (let i = startIdx; i < fallbackLines.length; i++) {
-    let line = String(fallbackLines[i] || '').replace(/[|¦_]+/g, ' ').replace(/\s+/g, ' ').trim();
-    if (FOOTER_STOP_REGEX.test(line)) break;
-    if (line.length < 3 || METADATA_NOISE_REGEX.test(line)) continue;
-    if (/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/.test(line)) continue;
-
-    line = line
-      .replace(/^\d{1,3}\s*[.):\-]\s+/, '')
-      .replace(/^\d{1,3}\s+(?=[a-zA-Z\u0900-\u097F]{2,})/, '')
-      .trim();
-
-    let explicitQty = null;
-    const unitQtyMatch = line.match(
-      /\b(\d+(?:\.\d+)?)\s*\/?\s*(?:pc|pcs|pieces|nos|units|mtr|meter|kg|gm|set|pair)s?\.?\b/i
-    );
-    if (unitQtyMatch) {
-      explicitQty = Math.round(parseFloat(unitQtyMatch[1]));
-      line = line.replace(unitQtyMatch[0], ' ');
-    }
-
-    const normalized = line
-      .replace(/\b\d+(?:\.\d+)?\s*%/g, ' ')
-      .replace(/(?:₹|rs\.?|inr)\s*/gi, ' ')
-      .replace(/(\d),(\d)/g, '$1$2');
-
-    const rawNums = [];
-    const numRegex = /\b\d+(?:\.\d{1,2})?\b/g;
-    let m;
-    while ((m = numRegex.exec(normalized)) !== null) {
-      rawNums.push(parseFloat(m[0]));
-    }
-
-    const productName = cleanCellProductName(normalized.replace(/\b\d+(?:\.\d{1,2})?\b/g, ' '));
-    if (!isValidTableProductName(productName, storeName)) continue;
-
-    const { qty, purchasePrice, amount } = resolveNumbersToQtyAndPrice(rawNums, explicitQty);
-    if ((qty <= 0 && purchasePrice <= 0) || qty >= 10000) continue;
-
-    excelRows.push([productName, qty, purchasePrice, '', '', amount]);
-  }
-
-  return excelRows;
-};
-
 const prepareVisionImagePayload = (file) =>
   new Promise((resolve, reject) => {
     const img = new Image();
@@ -712,7 +360,7 @@ const prepareVisionImagePayload = (file) =>
 
     img.onload = () => {
       try {
-        const maxDim = 1400;
+        const maxDim = 1600;
         const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
         const targetW = Math.max(1, Math.round(img.width * scale));
         const targetH = Math.max(1, Math.round(img.height * scale));
@@ -731,7 +379,7 @@ const prepareVisionImagePayload = (file) =>
         ctx.fillRect(0, 0, targetW, targetH);
         ctx.drawImage(img, 0, 0, targetW, targetH);
 
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.80);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
         URL.revokeObjectURL(objectUrl);
 
         const commaIdx = dataUrl.indexOf(',');
@@ -748,22 +396,33 @@ const prepareVisionImagePayload = (file) =>
 
     img.onerror = () => {
       URL.revokeObjectURL(objectUrl);
-      reject(new Error('Failed to load image for Vision API'));
+      reject(new Error(`Failed to load image: ${file.name}`));
     };
 
     img.src = objectUrl;
   });
 
-const convertBatchViaGeminiVision = async (imagePayloads, apiKey) => {
-  const activeModels = getActiveVisionModels();
+const convertBatchViaGeminiVision = async (imagePayloads, apiKey, onStatusUpdate) => {
+  let activeModels = getActiveVisionModels();
   if (activeModels.length === 0) {
-    throw new Error('All Vision models rate-limited');
+    const waitMs = Math.min(getSoonestCooldownMs(), 20000);
+    if (waitMs > 0) {
+      if (onStatusUpdate) {
+        onStatusUpdate(`AI rate limit reached — waiting ${Math.ceil(waitMs / 1000)}s before retrying...`);
+      }
+      await sleep(waitMs + 500);
+      activeModels = getActiveVisionModels();
+    }
+  }
+
+  if (activeModels.length === 0) {
+    throw new Error('Gemini API rate limit reached (429). Please wait 30 seconds and try again.');
   }
 
   const prompt =
     `Convert the product line-item tables across ${imagePayloads.length > 1 ? `all ${imagePayloads.length} attached purchase bill/invoice images` : 'this purchase bill/invoice image'} into a single combined JSON array. ` +
     'Extract ONLY the purchased product rows in order (exclude shop headers, party details, invoice numbers, dates, HSN codes, tax/CGST/SGST/freight lines, and grand totals). ' +
-    'Return a JSON array of objects with exact keys: "name" (string, clean product name without serial number or unit), "qty" (number, integer quantity), "purchasePrice" (number, per-unit purchase rate/price), "amount" (number, row total amount).';
+    'Return a JSON array of objects with exact keys: "name" (string, clean product name without serial number or unit), "qty" (number, quantity), "unit" (string, unit like "pcs", "met", "kg", "gram", "pkt", or "box"), "purchasePrice" (number, per-unit purchase rate/price), "amount" (number, row total amount).';
 
   const parts = [
     { text: prompt },
@@ -773,6 +432,7 @@ const convertBatchViaGeminiVision = async (imagePayloads, apiKey) => {
   ];
 
   let payload = null;
+  let lastErrorMsg = 'Gemini AI Vision request failed.';
 
   for (const modelName of activeModels) {
     const response = await fetch(
@@ -797,41 +457,47 @@ const convertBatchViaGeminiVision = async (imagePayloads, apiKey) => {
 
     if (response.status === 404) {
       unavailableVisionModels.add(modelName);
+      lastErrorMsg = `Model ${modelName} unavailable.`;
       continue;
     }
 
     if (response.status === 429) {
       rateLimitedVisionModels.set(modelName, Date.now() + 60000);
+      lastErrorMsg = 'Gemini API quota/rate limit reached (429).';
       continue;
     }
 
     if (response.status === 400 || response.status === 401 || response.status === 403) {
       VISION_CANDIDATE_MODELS.forEach((m) => rateLimitedVisionModels.set(m, Date.now() + 300000));
-      break;
+      throw new Error('Invalid or unauthorized Gemini API Key. Click the 🔑 button to update your key.');
     }
 
     if (response.status === 503) {
+      lastErrorMsg = 'Gemini Vision service temporarily busy (503).';
       await sleep(1500);
       continue;
     }
+
+    lastErrorMsg = `Gemini Vision error (${response.status}).`;
   }
 
   if (!payload) {
-    throw new Error('Vision API rate-limited or unavailable');
+    throw new Error(lastErrorMsg);
   }
 
   const rawText = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
   const parsed = JSON.parse(rawText);
   if (!Array.isArray(parsed) || parsed.length === 0) return null;
 
-  const excelRows = [['Product Name', 'Quantity', 'Purchase Price', 'Sale Price', 'MRP', 'Amount']];
+  const excelRows = [['Product Name', 'Quantity', 'Measure', 'Purchase Price', 'Sale Price', 'MRP', 'Amount']];
   parsed.forEach((row) => {
     const pName = String(row?.name || '').trim();
-    const pQty = Math.max(0, Math.round(Number(row?.qty) || 0));
+    const pQty = Math.max(0, roundQty(Number(row?.qty) || 0));
+    const pUnit = formatMeasureUnit(row?.unit || 'pcs');
     const pRate = Math.max(0, Number(row?.purchasePrice) || 0);
     const pAmt = Number(row?.amount) > 0 ? Number(row.amount) : Math.round(pQty * pRate * 100) / 100;
     if (pName && (pQty > 0 || pRate > 0)) {
-      excelRows.push([pName, pQty, pRate, '', '', pAmt]);
+      excelRows.push([pName, pQty, pUnit, pRate, '', '', pAmt]);
     }
   });
 
@@ -843,12 +509,218 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
   
   const [stockFilter, setStockFilter] = useState('all'); 
   const [categoryFilter, setCategoryFilter] = useState('all');
-  const categories = CATEGORIES;
+
+  // Persisted custom & deleted dropdown items
+  const [savedCustomCategories, setSavedCustomCategories] = useState(() => loadStoredList(CUSTOM_CATEGORIES_KEY));
+  const [savedCustomMeasures, setSavedCustomMeasures] = useState(() => loadStoredList(CUSTOM_MEASURES_KEY));
+  const [hiddenCategories, setHiddenCategories] = useState(() => loadStoredList(HIDDEN_CATEGORIES_KEY));
+  const [hiddenMeasures, setHiddenMeasures] = useState(() => loadStoredList(HIDDEN_MEASURES_KEY));
+
+  // Dropdown open states for custom Category & Measure selectors (with ✕ delete buttons)
+  const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
+  const [isMeasureDropdownOpen, setIsMeasureDropdownOpen] = useState(false);
+
+  const hiddenCategorySet = useMemo(
+    () => new Set(hiddenCategories.map((c) => c.toLowerCase())),
+    [hiddenCategories]
+  );
+
+  const hiddenMeasureSet = useMemo(
+    () => new Set(hiddenMeasures.map((m) => m.toLowerCase())),
+    [hiddenMeasures]
+  );
+
+  // Merge preset + saved + existing product categories (excluding deleted ones)
+  const namedCategories = useMemo(() => {
+    const seen = new Set();
+    const result = [];
+    const addUnique = (val) => {
+      const clean = String(val || '').trim();
+      if (!clean || clean.toLowerCase() === 'other') return;
+      const key = clean.toLowerCase();
+      if (hiddenCategorySet.has(key)) return;
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(clean);
+      }
+    };
+    PRESET_CATEGORIES.forEach(addUnique);
+    savedCustomCategories.forEach(addUnique);
+    products.forEach((p) => addUnique(p.category));
+    return result;
+  }, [savedCustomCategories, products, hiddenCategorySet]);
+
+  // Dropdown list for Add/Edit Form & Import Modal (always ends with 'Other')
+  const categories = useMemo(() => [...namedCategories, 'Other'], [namedCategories]);
+
+  // Merge saved custom measures + any non-builtin units already on products (excluding deleted ones)
+  const customMeasureList = useMemo(() => {
+    const seen = new Set();
+    const result = [];
+    const addUnique = (val) => {
+      const clean = formatMeasureUnit(val);
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (BUILTIN_NORMALIZED_UNITS.has(key) || key === 'other' || hiddenMeasureSet.has(key)) return;
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(clean);
+      }
+    };
+    savedCustomMeasures.forEach(addUnique);
+    products.forEach((p) => addUnique(p.measure));
+    return result;
+  }, [savedCustomMeasures, products, hiddenMeasureSet]);
+
+  // Dropdown options for Measure (built-ins + saved custom measures + 'other (custom)')
+  const measureOptions = useMemo(() => {
+    const visibleBase = BASE_MEASURE_OPTIONS.filter(
+      (opt) => !hiddenMeasureSet.has(opt.value.toLowerCase())
+    );
+    return [
+      ...visibleBase,
+      ...customMeasureList.map((u) => ({ value: u, label: u })),
+      { value: 'other', label: 'other (custom)' },
+    ];
+  }, [customMeasureList, hiddenMeasureSet]);
+
+  const registerCustomCategory = (rawCat) => {
+    const clean = String(rawCat || '').trim();
+    if (!clean || clean.toLowerCase() === 'other') return clean;
+    const lower = clean.toLowerCase();
+
+    if (hiddenCategorySet.has(lower)) {
+      setHiddenCategories((prev) => {
+        const updated = prev.filter((c) => c.toLowerCase() !== lower);
+        saveStoredList(HIDDEN_CATEGORIES_KEY, updated);
+        return updated;
+      });
+    }
+
+    const existing = namedCategories.find((c) => c.toLowerCase() === lower);
+    if (existing) return existing;
+
+    if (!PRESET_CATEGORIES.some((c) => c.toLowerCase() === lower)) {
+      setSavedCustomCategories((prev) => {
+        if (prev.some((c) => c.toLowerCase() === lower)) return prev;
+        const updated = [...prev, clean];
+        saveStoredList(CUSTOM_CATEGORIES_KEY, updated);
+        return updated;
+      });
+    }
+    return clean;
+  };
+
+  const registerCustomMeasure = (rawMeasure) => {
+    const clean = formatMeasureUnit(rawMeasure);
+    const lower = clean.toLowerCase();
+    if (!clean || lower === 'other') return clean;
+
+    // Un-hide if a built-in option was previously deleted
+    const matchingBase = BASE_MEASURE_OPTIONS.find(
+      (opt) =>
+        opt.value.toLowerCase() === lower ||
+        formatMeasureUnit(opt.value).toLowerCase() === lower
+    );
+    if (matchingBase) {
+      const baseLower = matchingBase.value.toLowerCase();
+      if (hiddenMeasureSet.has(baseLower)) {
+        setHiddenMeasures((prev) => {
+          const updated = prev.filter((m) => m.toLowerCase() !== baseLower);
+          saveStoredList(HIDDEN_MEASURES_KEY, updated);
+          return updated;
+        });
+      }
+      return clean;
+    }
+
+    if (BUILTIN_NORMALIZED_UNITS.has(lower)) return clean;
+
+    if (hiddenMeasureSet.has(lower)) {
+      setHiddenMeasures((prev) => {
+        const updated = prev.filter((m) => m.toLowerCase() !== lower);
+        saveStoredList(HIDDEN_MEASURES_KEY, updated);
+        return updated;
+      });
+    }
+
+    const existing = customMeasureList.find((m) => m.toLowerCase() === lower);
+    if (existing) return existing;
+
+    setSavedCustomMeasures((prev) => {
+      if (prev.some((m) => m.toLowerCase() === lower)) return prev;
+      const updated = [...prev, clean];
+      saveStoredList(CUSTOM_MEASURES_KEY, updated);
+      return updated;
+    });
+    return clean;
+  };
+
+  const handleDeleteCategoryOption = (e, catToDelete) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const lower = String(catToDelete || '').trim().toLowerCase();
+    if (!lower || lower === 'other') return;
+
+    setSavedCustomCategories((prev) => {
+      const updated = prev.filter((c) => c.toLowerCase() !== lower);
+      saveStoredList(CUSTOM_CATEGORIES_KEY, updated);
+      return updated;
+    });
+
+    setHiddenCategories((prev) => {
+      if (prev.some((c) => c.toLowerCase() === lower)) return prev;
+      const updated = [...prev, catToDelete];
+      saveStoredList(HIDDEN_CATEGORIES_KEY, updated);
+      return updated;
+    });
+
+    if (category.toLowerCase() === lower) {
+      const remaining = namedCategories.filter((c) => c.toLowerCase() !== lower);
+      setCategory(remaining[0] || 'Other');
+      setCustomCategory('');
+    }
+    if (categoryFilter.toLowerCase() === lower) {
+      setCategoryFilter('all');
+    }
+  };
+
+  const handleDeleteMeasureOption = (e, measureValueToDelete) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const lower = String(measureValueToDelete || '').trim().toLowerCase();
+    if (!lower || lower === 'other') return;
+
+    setSavedCustomMeasures((prev) => {
+      const updated = prev.filter((m) => m.toLowerCase() !== lower);
+      saveStoredList(CUSTOM_MEASURES_KEY, updated);
+      return updated;
+    });
+
+    setHiddenMeasures((prev) => {
+      if (prev.some((m) => m.toLowerCase() === lower)) return prev;
+      const updated = [...prev, measureValueToDelete];
+      saveStoredList(HIDDEN_MEASURES_KEY, updated);
+      return updated;
+    });
+
+    if (measureType.toLowerCase() === lower) {
+      const remaining = measureOptions.filter(
+        (opt) => opt.value !== 'other' && opt.value.toLowerCase() !== lower
+      );
+      setMeasureType(remaining[0]?.value || 'other');
+      setCustomMeasure('');
+    }
+  };
   
   const [isEditing, setIsEditing] = useState(false);
   const [editId, setEditId] = useState(null);
   const [name, setName] = useState('');
   const [category, setCategory] = useState('Saree'); 
+  const [customCategory, setCustomCategory] = useState('');
+  const [measureType, setMeasureType] = useState('pcs');
+  const [weightUnit, setWeightUnit] = useState('kg');
+  const [customMeasure, setCustomMeasure] = useState('');
   const [price, setPrice] = useState('');
   const [mrp, setMrp] = useState('');
   const [purchasePrice, setPurchasePrice] = useState('');
@@ -872,6 +744,10 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
   const [excelPreviewData, setExcelPreviewData] = useState(null);
 
   const nameRef = useRef(null);
+  const categoryDropdownRef = useRef(null);
+  const measureDropdownRef = useRef(null);
+  const customCategoryRef = useRef(null);
+  const customMeasureRef = useRef(null);
   const mrpRef = useRef(null);
   const purchaseRef = useRef(null);
   const priceRef = useRef(null);
@@ -880,6 +756,38 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
   const submitBtnRef = useRef(null);
   const fileImportRef = useRef(null); 
   const imageToExcelRef = useRef(null); 
+
+  // Close Category / Measure dropdowns when clicking outside or pressing Escape
+  useEffect(() => {
+    const handleOutsideClick = (event) => {
+      if (
+        categoryDropdownRef.current &&
+        !categoryDropdownRef.current.contains(event.target)
+      ) {
+        setIsCategoryDropdownOpen(false);
+      }
+      if (
+        measureDropdownRef.current &&
+        !measureDropdownRef.current.contains(event.target)
+      ) {
+        setIsMeasureDropdownOpen(false);
+      }
+    };
+
+    const handleEscKey = (event) => {
+      if (event.key === 'Escape') {
+        setIsCategoryDropdownOpen(false);
+        setIsMeasureDropdownOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEscKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEscKey);
+    };
+  }, []);
 
   useEffect(() => {
     let scanner = null;
@@ -914,8 +822,23 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
     }
   };
 
+  const resolveFormMeasure = () => {
+    if (measureType === 'pcs') return 'pcs';
+    if (measureType === 'meters') return 'met';
+    if (measureType === 'packets') return 'pkt';
+    if (measureType === 'box') return 'box';
+    if (measureType === 'weights') return formatMeasureUnit(weightUnit || 'kg');
+    if (measureType === 'other') return formatMeasureUnit(customMeasure || 'pcs');
+    return formatMeasureUnit(measureType);
+  };
+
+  const activeMeasureUnit = resolveFormMeasure();
+  const hasMeasureSubInput = measureType === 'weights' || measureType === 'other';
+  const activeMeasureLabel =
+    measureOptions.find((opt) => opt.value === measureType)?.label || measureType;
+
   const filteredProducts = products.filter(p => {
-    const currentStock = Number(p.stock) || 0;
+    const currentStock = roundQty(p.stock);
     const matchesSearch =
       (p.name || '').toLowerCase().includes(search.toLowerCase()) ||
       (p.barcode && String(p.barcode).includes(search));
@@ -943,7 +866,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
       for (const sheetName of workbook.SheetNames) {
         const worksheet = workbook.Sheets[sheetName];
         const rows2D = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
-        parsedItems = parseExcelRowsToItems(rows2D, products);
+        parsedItems = parseExcelRowsToItems(rows2D, products, namedCategories);
         if (parsedItems.length > 0) break;
       }
 
@@ -964,7 +887,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
   const handleConfigureVisionKey = () => {
     const currentKey = localStorage.getItem('gemini_api_key') || '';
     const entered = window.prompt(
-      'Optional: Enter your Gemini API Key for AI Vision Image-to-Excel table conversion (leave blank to use built-in offline converter):',
+      'Enter your Gemini API Key for AI Image-to-Excel bill conversion:',
       currentKey
     );
     if (entered === null) return;
@@ -972,10 +895,13 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
     if (trimmed) {
       localStorage.setItem('gemini_api_key', trimmed);
       rateLimitedVisionModels.clear();
-      alert('✅ Vision API key saved for Image-to-Excel conversion!');
+      unavailableVisionModels.clear();
+      alert('✅ Gemini AI API key saved!');
+      return trimmed;
     } else {
       localStorage.removeItem('gemini_api_key');
-      alert('Cleared Vision API key. Using built-in offline Image-to-Excel converter.');
+      alert('Gemini API key removed.');
+      return '';
     }
   };
 
@@ -983,92 +909,50 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
 
-    setIsConvertingImage(true);
-    const combinedRows = [['Product Name', 'Quantity', 'Purchase Price', 'Sale Price', 'MRP', 'Amount']];
-    let processedCount = 0;
-    const failedFiles = [];
-
-    const visionKey =
+    let visionKey =
       (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GEMINI_API_KEY) ||
       localStorage.getItem('gemini_api_key') ||
       '';
 
-    let ocrWorker = null;
-
-    const runOfflineOcrOnFiles = async (batchFiles) => {
-      if (!ocrWorker && typeof Tesseract.createWorker === 'function') {
-        try {
-          ocrWorker = await Tesseract.createWorker('eng');
-        } catch (workerErr) {
-          ocrWorker = null;
-        }
+    if (!visionKey) {
+      const enteredKey = handleConfigureVisionKey();
+      if (!enteredKey) {
+        e.target.value = null;
+        return;
       }
+      visionKey = enteredKey;
+    }
 
-      for (const file of batchFiles) {
-        setConversionStage(`Scanning ${file.name} (offline OCR)...`);
-        let ocrResult = null;
-        const croppedCanvas = await preprocessReceiptCanvas(file);
-
-        if (croppedCanvas) {
-          try {
-            ocrResult = ocrWorker
-              ? await ocrWorker.recognize(croppedCanvas)
-              : await Tesseract.recognize(croppedCanvas, 'eng');
-          } catch (canvasErr) {
-            ocrResult = ocrWorker
-              ? await ocrWorker.recognize(file)
-              : await Tesseract.recognize(file, 'eng');
-          }
-        } else {
-          ocrResult = ocrWorker
-            ? await ocrWorker.recognize(file)
-            : await Tesseract.recognize(file, 'eng');
-        }
-
-        const imageRows = buildExcelRowsFromOcrData(ocrResult?.data, storeDetails?.name);
-        if (imageRows && imageRows.length > 1) {
-          combinedRows.push(...imageRows.slice(1));
-          processedCount += 1;
-        } else {
-          failedFiles.push(file.name);
-        }
-      }
-    };
+    setIsConvertingImage(true);
+    const combinedRows = [['Product Name', 'Quantity', 'Measure', 'Purchase Price', 'Sale Price', 'MRP', 'Amount']];
+    let processedCount = 0;
+    const failedFiles = [];
 
     try {
       const BATCH_SIZE = 4;
       for (let start = 0; start < files.length; start += BATCH_SIZE) {
         const batch = files.slice(start, start + BATCH_SIZE);
-        let batchHandledByVision = false;
+        if (start > 0) await sleep(2000);
 
-        if (visionKey && getActiveVisionModels().length > 0) {
-          if (start > 0) await sleep(1500);
-          setConversionStage(
-            files.length > 1
-              ? `Reading images ${start + 1}–${start + batch.length} of ${files.length}...`
-              : `Converting ${batch[0].name} to Excel...`
-          );
+        setConversionStage(
+          files.length > 1
+            ? `AI scanning images ${start + 1}–${start + batch.length} of ${files.length}...`
+            : `AI converting ${batch[0].name} to Excel...`
+        );
 
-          try {
-            const payloads = await Promise.all(batch.map((f) => prepareVisionImagePayload(f)));
-            const batchRows = await convertBatchViaGeminiVision(payloads, visionKey);
-            if (batchRows && batchRows.length > 1) {
-              combinedRows.push(...batchRows.slice(1));
-              processedCount += batch.length;
-              batchHandledByVision = true;
-            }
-          } catch (visionErr) {
-            // Rate-limited or unavailable: fall back cleanly to offline OCR below
-          }
-        }
+        const payloads = await Promise.all(batch.map((f) => prepareVisionImagePayload(f)));
+        const batchRows = await convertBatchViaGeminiVision(payloads, visionKey, setConversionStage);
 
-        if (!batchHandledByVision) {
-          await runOfflineOcrOnFiles(batch);
+        if (batchRows && batchRows.length > 1) {
+          combinedRows.push(...batchRows.slice(1));
+          processedCount += batch.length;
+        } else {
+          failedFiles.push(...batch.map((f) => f.name));
         }
       }
 
       if (combinedRows.length <= 1) {
-        alert('❌ Could not extract any product rows from the selected image(s). Try clearer, well-lit photos of the bill.');
+        alert('❌ AI could not detect any product rows from the selected bill image(s). Try a clearer photo.');
         return;
       }
 
@@ -1088,12 +972,9 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
         ),
       });
     } catch (error) {
-      console.error('Image to Excel conversion failed:', error);
-      alert(`❌ Failed to convert image(s) to Excel: ${error?.message || 'Unreadable image.'}`);
+      console.error('AI Image to Excel conversion failed:', error);
+      alert(`❌ AI Conversion failed: ${error?.message || 'Please check your Gemini API key and try again.'}`);
     } finally {
-      if (ocrWorker) {
-        await ocrWorker.terminate().catch(() => {});
-      }
       setIsConvertingImage(false);
       setConversionStage('');
       e.target.value = null;
@@ -1126,7 +1007,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
   const addExcelPreviewRow = () => {
     setExcelPreviewData((prev) => {
       if (!prev) return prev;
-      const colCount = prev.rows[0]?.length || 6;
+      const colCount = prev.rows[0]?.length || 7;
       return {
         ...prev,
         rows: [...prev.rows, Array(colCount).fill('')],
@@ -1177,7 +1058,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
   const handleAddPreviewedExcelToInventory = () => {
     if (!excelPreviewData || !excelPreviewData.rows?.length) return;
 
-    const parsedItems = parseExcelRowsToItems(excelPreviewData.rows, products);
+    const parsedItems = parseExcelRowsToItems(excelPreviewData.rows, products, namedCategories);
     const validRows = parsedItems.filter((item) => String(item.name || '').trim() !== '');
 
     if (validRows.length === 0) {
@@ -1190,10 +1071,12 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
     );
 
     const readyProducts = validRows.map((item, idx) => {
-      const parsedStock = Math.max(0, parseInt(item.stock, 10) || 0);
+      const parsedStock = Math.max(0, roundQty(item.stock));
       const parsedPurchase = Math.max(0, parseFloat(item.purchasePrice) || 0);
       const parsedSale = Math.max(0, parseFloat(item.price) || 0);
       const parsedMrp = Math.max(0, parseFloat(item.mrp) || parsedSale);
+      const finalCategory = registerCustomCategory(item.category || inferCategoryFromName(item.name)) || 'Other';
+      const finalMeasure = registerCustomMeasure(item.measure || 'pcs');
 
       let finalBarcode = String(item.barcode || '').trim();
       if (!finalBarcode || usedBarcodes.has(finalBarcode)) {
@@ -1205,7 +1088,8 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
       return {
         id: Date.now() + idx,
         name: String(item.name).trim(),
-        category: item.category || inferCategoryFromName(item.name),
+        category: finalCategory,
+        measure: finalMeasure,
         stock: parsedStock,
         purchasePrice: parsedPurchase,
         price: parsedSale,
@@ -1240,6 +1124,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
         tempId: `${Date.now()}_manual_${prev.length}`,
         name: '',
         category: 'Other',
+        measure: 'pcs',
         stock: 0,
         purchasePrice: 0,
         price: 0,
@@ -1261,10 +1146,12 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
     );
 
     const readyProducts = validRows.map((item, idx) => {
-      const parsedStock = Math.max(0, parseInt(item.stock, 10) || 0);
+      const parsedStock = Math.max(0, roundQty(item.stock));
       const parsedPurchase = Math.max(0, parseFloat(item.purchasePrice) || 0);
       const parsedSale = Math.max(0, parseFloat(item.price) || 0);
       const parsedMrp = Math.max(0, parseFloat(item.mrp) || parsedSale);
+      const finalCategory = registerCustomCategory(item.category) || 'Other';
+      const finalMeasure = registerCustomMeasure(item.measure || 'pcs');
 
       let finalBarcode = String(item.barcode || '').trim();
       if (!finalBarcode || usedBarcodes.has(finalBarcode)) {
@@ -1276,7 +1163,8 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
       return {
         id: Date.now() + idx,
         name: String(item.name).trim(),
-        category: item.category || 'Other',
+        category: finalCategory,
+        measure: finalMeasure,
         stock: parsedStock,
         purchasePrice: parsedPurchase,
         price: parsedSale,
@@ -1294,17 +1182,33 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
   const handleSaveProduct = (e) => {
     e.preventDefault();
     if (!name.trim() || !price || !barcodeStr.trim()) return alert("Name, Price, and Barcode are required!");
+    if (category === 'Other' && !customCategory.trim()) {
+      alert("Please enter your custom category.");
+      customCategoryRef.current?.focus();
+      return;
+    }
+    if (measureType === 'other' && !customMeasure.trim()) {
+      alert("Please enter your custom measure unit.");
+      customMeasureRef.current?.focus();
+      return;
+    }
 
     const parsedPrice = parseFloat(price) || 0;
     const parsedMrp = parseFloat(mrp) || parsedPrice;
     const parsedPurchase = parseFloat(purchasePrice) || 0;
-    const parsedStock = parseInt(stock, 10) || 0;
+    const parsedStock = Math.max(0, roundQty(stock));
     const trimmedBarcode = barcodeStr.trim();
+
+    const resolvedCategory =
+      category === 'Other' ? registerCustomCategory(customCategory) : category;
+    const resolvedMeasure =
+      measureType === 'other' ? registerCustomMeasure(customMeasure) : resolveFormMeasure();
 
     const productData = {
       id: editId || Date.now(),
       name: name.trim(),
-      category, 
+      category: resolvedCategory,
+      measure: resolvedMeasure,
       price: parsedPrice,
       mrp: parsedMrp,
       purchasePrice: parsedPurchase,
@@ -1326,14 +1230,35 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
   };
 
   const editProduct = (p) => {
+    const allowedMeasureSet = new Set(measureOptions.map((opt) => opt.value));
+    const mState = getMeasureFormState(p.measure, customMeasureList, allowedMeasureSet);
+    const storedCat = String(p.category || '').trim();
+    const matchedCategory = namedCategories.find(
+      (cat) => cat.toLowerCase() === storedCat.toLowerCase()
+    );
+
     setIsEditing(true);
     setEditId(p.id);
     setName(p.name); 
-    setCategory(p.category || 'Saree'); 
+
+    if (matchedCategory) {
+      setCategory(matchedCategory);
+      setCustomCategory('');
+    } else if (storedCat && storedCat.toLowerCase() !== 'other') {
+      setCategory('Other');
+      setCustomCategory(storedCat);
+    } else {
+      setCategory('Other');
+      setCustomCategory('');
+    }
+
+    setMeasureType(mState.type);
+    setWeightUnit(mState.weightUnit);
+    setCustomMeasure(mState.custom);
     setPrice(p.price);
     setMrp(p.mrp || p.price);
     setPurchasePrice(p.purchasePrice || '');
-    setStock(Number(p.stock) || 0);
+    setStock(roundQty(p.stock));
     setBarcodeStr(p.barcode);
     if (nameRef.current) nameRef.current.focus();
   };
@@ -1346,7 +1271,22 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
   };
 
   const resetForm = () => {
-    setIsEditing(false); setEditId(null); setName(''); setCategory('Saree'); setPrice(''); setMrp(''); setPurchasePrice(''); setStock(''); setBarcodeStr('');
+    const firstMeasure = measureOptions.find((opt) => opt.value !== 'other')?.value || 'other';
+    setIsEditing(false);
+    setEditId(null);
+    setName('');
+    setCategory(namedCategories[0] || 'Other');
+    setCustomCategory('');
+    setMeasureType(firstMeasure);
+    setWeightUnit('kg');
+    setCustomMeasure('');
+    setPrice('');
+    setMrp('');
+    setPurchasePrice('');
+    setStock('');
+    setBarcodeStr('');
+    setIsCategoryDropdownOpen(false);
+    setIsMeasureDropdownOpen(false);
   };
 
   // --- Print Settings ---
@@ -1404,17 +1344,23 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
     }
   });
 
+  const getExcelColumnWidthClass = (colIdx) => {
+    if (colIdx === 0) return 'min-w-[190px] sm:min-w-[240px]';
+    if (colIdx === 1 || colIdx === 2) return 'min-w-[85px]';
+    return 'min-w-[115px]';
+  };
+
   return (
     <div className="p-4 pt-16 md:p-6 min-h-screen flex flex-col gap-6 overflow-y-auto bg-slate-50 font-sans w-full relative">
       
       {/* SINGLE / MULTI-IMAGE -> COMBINED EXCEL PREVIEW MODAL */}
       {excelPreviewData && (
-        <div className="fixed inset-0 bg-slate-900/75 z-[60] flex items-center justify-center p-3 md:p-6 backdrop-blur-sm">
-          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
-            <div className="flex flex-wrap justify-between items-center gap-3 p-4 md:p-5 border-b border-slate-200 bg-emerald-50/70 shrink-0">
-              <div className="flex-1 min-w-[240px]">
+        <div className="fixed inset-0 bg-slate-900/75 z-[60] flex items-center justify-center p-2 sm:p-4 md:p-6 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-5xl max-h-[92dvh] flex flex-col overflow-hidden min-w-0">
+            <div className="flex flex-wrap justify-between items-center gap-2 p-3 sm:p-4 md:p-5 border-b border-slate-200 bg-emerald-50/70 shrink-0">
+              <div className="flex-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="bg-emerald-600 text-white text-[10px] font-bold px-2 py-0.5 rounded uppercase tracking-wider">
+                  <span className="bg-emerald-600 text-white text-[10px] font-bold px-2 py-0.5 rounded uppercase tracking-wider shrink-0">
                     XLSX Preview
                   </span>
                   <input
@@ -1423,123 +1369,132 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
                     onChange={(e) =>
                       setExcelPreviewData((prev) => (prev ? { ...prev, fileName: e.target.value } : prev))
                     }
-                    className="text-base md:text-lg font-bold text-slate-800 bg-white border border-emerald-300 rounded-lg px-2.5 py-0.5 outline-none focus:ring-2 focus:ring-emerald-500"
+                    className="text-sm sm:text-base md:text-lg font-bold text-slate-800 bg-white border border-emerald-300 rounded-lg px-2.5 py-0.5 outline-none focus:ring-2 focus:ring-emerald-500 min-w-0 max-w-full"
                     title="Edit Excel file name before downloading"
                   />
                 </div>
                 <p className="text-xs md:text-sm text-slate-600 mt-1">
                   {excelPreviewData.totalSelected > 1
-                    ? `Merged ${excelPreviewData.sourceCount} of ${excelPreviewData.totalSelected} images into one sheet`
+                    ? `Merged ${excelPreviewData.sourceCount} of ${excelPreviewData.totalSelected} images`
                     : 'Converted from 1 image'}{' '}
-                  • <span className="font-semibold">{Math.max(0, excelPreviewData.rows.length - 1)} data rows</span>. Enter <span className="font-semibold text-emerald-700">Sale Price</span> &amp; <span className="font-semibold text-blue-700">MRP</span>, then download .xlsx or add to stock.
+                  • <span className="font-semibold">{Math.max(0, excelPreviewData.rows.length - 1)} rows</span>. Fill <span className="font-semibold text-emerald-700">Sale Price</span> &amp; <span className="font-semibold text-blue-700">MRP</span>, then download or add to stock.
                   {excelPreviewData.failedFiles?.length > 0 && (
                     <span className="text-amber-700 font-semibold ml-1">
-                      (Skipped unreadable: {excelPreviewData.failedFiles.join(', ')})
+                      (Skipped: {excelPreviewData.failedFiles.join(', ')})
                     </span>
                   )}
+                </p>
+                <p className="sm:hidden text-[11px] font-semibold text-emerald-700 mt-1">
+                  ← Swipe table sideways to edit Sale Price &amp; MRP →
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setExcelPreviewData(null)}
-                className="w-8 h-8 flex items-center justify-center bg-white hover:bg-red-500 hover:text-white rounded-full text-slate-600 font-bold border border-slate-200 transition-colors"
+                className="w-8 h-8 flex items-center justify-center bg-white hover:bg-red-500 hover:text-white rounded-full text-slate-600 font-bold border border-slate-200 transition-colors shrink-0"
                 title="Close Preview"
               >
                 ✕
               </button>
             </div>
 
-            <div className="overflow-auto flex-1 p-3 md:p-4 bg-slate-100/70">
-              <div className="bg-white border border-slate-300 rounded-lg overflow-hidden shadow-xs">
-                <table className="w-full text-left border-collapse min-w-[760px]">
-                  <thead>
-                    <tr className="bg-slate-200/80 text-slate-600 text-[11px] font-bold border-b border-slate-300">
-                      <th className="w-10 p-2 text-center border-r border-slate-300 bg-slate-200">#</th>
-                      {(excelPreviewData.rows[0] || []).map((_, colIdx) => (
-                        <th
-                          key={colIdx}
-                          className="p-2 text-center border-r border-slate-300 font-mono"
-                        >
-                          {getExcelColumnLetter(colIdx)}
-                        </th>
-                      ))}
-                      <th className="w-10 p-2 text-center"></th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 text-sm">
-                    {excelPreviewData.rows.map((row, rowIdx) => {
-                      const isHeaderRow = rowIdx === 0;
-                      return (
-                        <tr
-                          key={rowIdx}
-                          className={isHeaderRow ? 'bg-emerald-50 font-bold text-emerald-950' : 'bg-white hover:bg-blue-50/40'}
-                        >
-                          <td className="p-2 text-center text-xs font-mono text-slate-500 bg-slate-100 border-r border-slate-300 select-none">
-                            {rowIdx + 1}
-                          </td>
-                          {row.map((cellVal, colIdx) => {
-                            const headerLabel = String(excelPreviewData.rows[0]?.[colIdx] || '').toLowerCase();
-                            const isSaleCol = !isHeaderRow && headerLabel.includes('sale');
-                            const isMrpCol = !isHeaderRow && headerLabel.includes('mrp');
+            <div
+              className="flex-1 min-h-0 min-w-0 w-full overflow-x-auto overflow-y-auto overscroll-contain touch-pan-x touch-pan-y p-2 sm:p-4 bg-slate-100/70"
+              style={{ WebkitOverflowScrolling: 'touch' }}
+            >
+              <table className="w-max min-w-full text-left border-collapse bg-white border border-slate-300 shadow-xs">
+                <thead className="sticky top-0 z-20">
+                  <tr className="bg-slate-200 text-slate-600 text-[11px] font-bold border-b border-slate-300">
+                    <th className="sticky left-0 z-30 w-10 min-w-[40px] p-2 text-center border-r border-slate-300 bg-slate-200">#</th>
+                    {(excelPreviewData.rows[0] || []).map((_, colIdx) => (
+                      <th
+                        key={colIdx}
+                        className={`p-2 text-center border-r border-slate-300 font-mono bg-slate-200 ${getExcelColumnWidthClass(colIdx)}`}
+                      >
+                        {getExcelColumnLetter(colIdx)}
+                      </th>
+                    ))}
+                    <th className="w-10 min-w-[40px] p-2 text-center bg-slate-200"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-sm">
+                  {excelPreviewData.rows.map((row, rowIdx) => {
+                    const isHeaderRow = rowIdx === 0;
+                    return (
+                      <tr
+                        key={rowIdx}
+                        className={isHeaderRow ? 'bg-emerald-50 font-bold text-emerald-950' : 'bg-white hover:bg-blue-50/40'}
+                      >
+                        <td className="sticky left-0 z-10 p-2 text-center text-xs font-mono text-slate-500 bg-slate-100 border-r border-slate-300 select-none">
+                          {rowIdx + 1}
+                        </td>
+                        {row.map((cellVal, colIdx) => {
+                          const headerLabel = String(excelPreviewData.rows[0]?.[colIdx] || '').toLowerCase();
+                          const isSaleCol = !isHeaderRow && headerLabel.includes('sale');
+                          const isMrpCol = !isHeaderRow && headerLabel.includes('mrp');
+                          const isMeasureCol = !isHeaderRow && headerLabel.includes('measure');
+                          const isNumericCol = !isHeaderRow && colIdx > 0 && !isMeasureCol;
 
-                            return (
-                              <td
-                                key={colIdx}
-                                className={`p-0 border-r border-slate-200 ${
-                                  isSaleCol
-                                    ? 'bg-emerald-50/50'
+                          return (
+                            <td
+                              key={colIdx}
+                              className={`p-0 border-r border-slate-200 ${getExcelColumnWidthClass(colIdx)} ${
+                                isSaleCol
+                                  ? 'bg-emerald-50/60'
+                                  : isMrpCol
+                                  ? 'bg-blue-50/60'
+                                  : ''
+                              }`}
+                            >
+                              <input
+                                type="text"
+                                inputMode={isNumericCol ? 'decimal' : 'text'}
+                                data-excel-cell={`${rowIdx}-${colIdx}`}
+                                value={cellVal}
+                                placeholder={isSaleCol || isMrpCol ? '0' : ''}
+                                onKeyDown={(e) => handleExcelCellKeyDown(e, rowIdx, colIdx)}
+                                onChange={(e) => updateExcelPreviewCell(rowIdx, colIdx, e.target.value)}
+                                className={`w-full px-2.5 py-2.5 bg-transparent outline-none focus:bg-blue-50/70 focus:ring-2 focus:ring-inset focus:ring-emerald-500 text-sm ${
+                                  isHeaderRow
+                                    ? 'font-bold text-emerald-900'
+                                    : isSaleCol
+                                    ? 'text-right font-mono font-bold text-emerald-700'
                                     : isMrpCol
-                                    ? 'bg-blue-50/50'
-                                    : ''
+                                    ? 'text-right font-mono font-semibold text-blue-700'
+                                    : isMeasureCol
+                                    ? 'text-center font-semibold text-slate-700'
+                                    : colIdx > 0
+                                    ? 'text-right font-mono text-slate-800'
+                                    : 'font-medium text-slate-800'
                                 }`}
-                              >
-                                <input
-                                  type="text"
-                                  data-excel-cell={`${rowIdx}-${colIdx}`}
-                                  value={cellVal}
-                                  placeholder={isSaleCol || isMrpCol ? '0' : ''}
-                                  onKeyDown={(e) => handleExcelCellKeyDown(e, rowIdx, colIdx)}
-                                  onChange={(e) => updateExcelPreviewCell(rowIdx, colIdx, e.target.value)}
-                                  className={`w-full px-2.5 py-2 bg-transparent outline-none focus:bg-blue-50/70 focus:ring-2 focus:ring-inset focus:ring-emerald-500 text-sm ${
-                                    isHeaderRow
-                                      ? 'font-bold text-emerald-900'
-                                      : isSaleCol
-                                      ? 'text-right font-mono font-bold text-emerald-700'
-                                      : isMrpCol
-                                      ? 'text-right font-mono font-semibold text-blue-700'
-                                      : colIdx > 0
-                                      ? 'text-right font-mono text-slate-800'
-                                      : 'font-medium text-slate-800'
-                                  }`}
-                                />
-                              </td>
-                            );
-                          })}
-                          <td className="p-1 text-center">
-                            {!isHeaderRow && (
-                              <button
-                                type="button"
-                                onClick={() => removeExcelPreviewRow(rowIdx)}
-                                className="w-6 h-6 inline-flex items-center justify-center rounded hover:bg-red-100 text-slate-400 hover:text-red-600 text-xs font-bold transition-colors"
-                                title="Delete Row"
-                              >
-                                ✕
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                              />
+                            </td>
+                          );
+                        })}
+                        <td className="p-1 text-center">
+                          {!isHeaderRow && (
+                            <button
+                              type="button"
+                              onClick={() => removeExcelPreviewRow(rowIdx)}
+                              className="w-7 h-7 inline-flex items-center justify-center rounded hover:bg-red-100 text-slate-400 hover:text-red-600 text-xs font-bold transition-colors"
+                              title="Delete Row"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
 
-            <div className="p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap justify-between items-center gap-3 shrink-0">
+            <div className="p-3 sm:p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap justify-between items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={addExcelPreviewRow}
-                className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-sm"
+                className="px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-xs sm:text-sm"
               >
                 + Add Row
               </button>
@@ -1547,21 +1502,21 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
                 <button
                   type="button"
                   onClick={() => setExcelPreviewData(null)}
-                  className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-xl text-sm"
+                  className="px-3.5 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-xl text-xs sm:text-sm"
                 >
                   Close
                 </button>
                 <button
                   type="button"
                   onClick={handleDownloadPreviewedExcel}
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-sm shadow-sm flex items-center gap-2"
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs sm:text-sm shadow-sm flex items-center gap-1.5"
                 >
-                  📥 Download Excel (.xlsx)
+                  📥 Download (.xlsx)
                 </button>
                 <button
                   type="button"
                   onClick={handleAddPreviewedExcelToInventory}
-                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-sm shadow-sm flex items-center gap-2"
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs sm:text-sm shadow-sm flex items-center gap-1.5"
                 >
                   📦 Add to Inventory
                 </button>
@@ -1573,124 +1528,178 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
 
       {/* IMPORT XLS -> POS INVENTORY PREVIEW MODAL */}
       {importPreviewItems.length > 0 && (
-        <div className="fixed inset-0 bg-slate-900/75 z-[60] flex items-center justify-center p-3 md:p-6 backdrop-blur-sm">
-          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
-            <div className="flex flex-wrap justify-between items-center gap-3 p-4 md:p-5 border-b border-slate-200 bg-slate-50 shrink-0">
-              <div>
-                <h2 className="text-lg md:text-xl font-bold text-slate-800">
+        <div className="fixed inset-0 bg-slate-900/75 z-[60] flex items-center justify-center p-2 sm:p-4 md:p-6 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[92dvh] flex flex-col overflow-hidden min-w-0">
+            <div className="flex flex-wrap justify-between items-center gap-2 p-3 sm:p-4 md:p-5 border-b border-slate-200 bg-slate-50 shrink-0">
+              <div className="flex-1 min-w-0">
+                <h2 className="text-base sm:text-lg md:text-xl font-bold text-slate-800">
                   Review Extracted Items ({importPreviewItems.length})
                 </h2>
                 <p className="text-xs md:text-sm text-slate-500 mt-0.5">
-                  Source: <span className="font-semibold text-slate-700">{importSourceLabel}</span> — Extracted Product Name, Quantity &amp; Purchase Price. Enter Sale Price before importing.
+                  Source: <span className="font-semibold text-slate-700">{importSourceLabel}</span> — Enter Sale Price &amp; MRP before importing.
+                </p>
+                <p className="sm:hidden text-[11px] font-semibold text-blue-700 mt-1">
+                  ← Swipe table sideways to fill Sale Price &amp; MRP →
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setImportPreviewItems([])}
-                className="w-8 h-8 flex items-center justify-center bg-slate-200 hover:bg-red-500 hover:text-white rounded-full text-slate-600 font-bold transition-colors"
+                className="w-8 h-8 flex items-center justify-center bg-slate-200 hover:bg-red-500 hover:text-white rounded-full text-slate-600 font-bold transition-colors shrink-0"
               >
                 ✕
               </button>
             </div>
 
-            <div className="overflow-auto flex-1 p-3 md:p-4">
-              <table className="w-full text-left border-collapse min-w-[650px]">
-                <thead className="bg-slate-100 text-slate-600 uppercase text-[10px] tracking-wider sticky top-0">
+            <div
+              className="flex-1 min-h-0 min-w-0 w-full overflow-x-auto overflow-y-auto overscroll-contain touch-pan-x touch-pan-y p-2 sm:p-4"
+              style={{ WebkitOverflowScrolling: 'touch' }}
+            >
+              <datalist id="inventory-measure-suggestions">
+                <option value="pcs" />
+                <option value="met" />
+                <option value="kg" />
+                <option value="gram" />
+                <option value="pkt" />
+                <option value="box" />
+                {customMeasureList.map((u) => (
+                  <option key={u} value={u} />
+                ))}
+              </datalist>
+
+              <table className="w-max min-w-full text-left border-collapse">
+                <thead className="bg-slate-100 text-slate-600 uppercase text-[10px] tracking-wider sticky top-0 z-10">
                   <tr>
-                    <th className="p-2.5 font-bold">Product Name *</th>
-                    <th className="p-2.5 font-bold w-24 text-center">Qty (Stock)</th>
-                    <th className="p-2.5 font-bold w-28 text-right text-amber-700">Purchase (₹)</th>
-                    <th className="p-2.5 font-bold w-28 text-right text-emerald-700">Sale Price (₹)</th>
-                    <th className="p-2.5 font-bold w-24 text-right">MRP (₹)</th>
-                    <th className="p-2.5 font-bold w-28">Category</th>
+                    <th className="p-2.5 font-bold min-w-[180px]">Product Name *</th>
+                    <th className="p-2.5 font-bold min-w-[85px] text-center">Qty (Stock)</th>
+                    <th className="p-2.5 font-bold min-w-[95px] text-center">Measure</th>
+                    <th className="p-2.5 font-bold min-w-[110px] text-right text-amber-700">Purchase (₹)</th>
+                    <th className="p-2.5 font-bold min-w-[115px] text-right text-emerald-700">Sale Price (₹)</th>
+                    <th className="p-2.5 font-bold min-w-[105px] text-right">MRP (₹)</th>
+                    <th className="p-2.5 font-bold min-w-[140px]">Category</th>
                     <th className="p-2.5 font-bold w-12 text-center">Remove</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
-                  {importPreviewItems.map((item) => (
-                    <tr key={item.tempId} className="hover:bg-slate-50">
-                      <td className="p-2">
-                        <input
-                          type="text"
-                          value={item.name}
-                          onChange={(e) => updatePreviewItem(item.tempId, 'name', e.target.value)}
-                          placeholder="Product name"
-                          className="w-full p-1.5 border border-slate-300 rounded-lg text-sm font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-blue-500"
-                        />
-                      </td>
-                      <td className="p-2">
-                        <input
-                          type="number"
-                          min="0"
-                          value={item.stock}
-                          onChange={(e) => updatePreviewItem(item.tempId, 'stock', e.target.value)}
-                          className="w-full p-1.5 border border-blue-300 bg-blue-50/60 rounded-lg text-sm font-bold text-center text-blue-800 outline-none focus:ring-2 focus:ring-blue-500"
-                        />
-                      </td>
-                      <td className="p-2">
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={item.purchasePrice}
-                          onChange={(e) => updatePreviewItem(item.tempId, 'purchasePrice', e.target.value)}
-                          className="w-full p-1.5 border border-amber-300 bg-amber-50/70 rounded-lg text-sm text-right font-bold text-amber-800 outline-none focus:ring-2 focus:ring-amber-500"
-                        />
-                      </td>
-                      <td className="p-2">
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={item.price}
-                          onChange={(e) => updatePreviewItem(item.tempId, 'price', e.target.value)}
-                          placeholder="0"
-                          className="w-full p-1.5 border border-emerald-300 bg-emerald-50/70 rounded-lg text-sm text-right font-bold text-emerald-700 outline-none focus:ring-2 focus:ring-emerald-500"
-                        />
-                      </td>
-                      <td className="p-2">
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={item.mrp}
-                          onChange={(e) => updatePreviewItem(item.tempId, 'mrp', e.target.value)}
-                          placeholder="0"
-                          className="w-full p-1.5 border border-slate-300 rounded-lg text-sm text-right text-slate-600 outline-none focus:ring-2 focus:ring-blue-500"
-                        />
-                      </td>
-                      <td className="p-2">
-                        <select
-                          value={item.category}
-                          onChange={(e) => updatePreviewItem(item.tempId, 'category', e.target.value)}
-                          className="w-full p-1.5 border border-slate-300 rounded-lg text-xs font-semibold bg-white outline-none"
-                        >
-                          {categories.map((cat) => (
-                            <option key={cat} value={cat}>{cat}</option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="p-2 text-center">
-                        <button
-                          type="button"
-                          onClick={() => removePreviewItem(item.tempId)}
-                          className="p-1.5 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg font-bold text-xs"
-                          title="Remove Row"
-                        >
-                          ✕
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {importPreviewItems.map((item) => {
+                    const matchedCat = namedCategories.find(
+                      (c) => c.toLowerCase() === String(item.category || '').trim().toLowerCase()
+                    );
+                    const selectVal = matchedCat || 'Other';
+                    return (
+                      <tr key={item.tempId} className="hover:bg-slate-50">
+                        <td className="p-2">
+                          <input
+                            type="text"
+                            value={item.name}
+                            onChange={(e) => updatePreviewItem(item.tempId, 'name', e.target.value)}
+                            placeholder="Product name"
+                            className="w-full p-1.5 border border-slate-300 rounded-lg text-sm font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            min="0"
+                            step="any"
+                            value={item.stock}
+                            onChange={(e) => updatePreviewItem(item.tempId, 'stock', e.target.value)}
+                            className="w-full p-1.5 border border-blue-300 bg-blue-50/60 rounded-lg text-sm font-bold text-center text-blue-800 outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <input
+                            type="text"
+                            list="inventory-measure-suggestions"
+                            value={item.measure || 'pcs'}
+                            onChange={(e) => updatePreviewItem(item.tempId, 'measure', e.target.value)}
+                            placeholder="pcs"
+                            className="w-full p-1.5 border border-slate-300 rounded-lg text-xs font-bold text-center text-slate-700 outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            min="0"
+                            step="0.01"
+                            value={item.purchasePrice}
+                            onChange={(e) => updatePreviewItem(item.tempId, 'purchasePrice', e.target.value)}
+                            className="w-full p-1.5 border border-amber-300 bg-amber-50/70 rounded-lg text-sm text-right font-bold text-amber-800 outline-none focus:ring-2 focus:ring-amber-500"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            min="0"
+                            step="0.01"
+                            value={item.price}
+                            onChange={(e) => updatePreviewItem(item.tempId, 'price', e.target.value)}
+                            placeholder="0"
+                            className="w-full p-1.5 border border-emerald-300 bg-emerald-50/70 rounded-lg text-sm text-right font-bold text-emerald-700 outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            min="0"
+                            step="0.01"
+                            value={item.mrp}
+                            onChange={(e) => updatePreviewItem(item.tempId, 'mrp', e.target.value)}
+                            placeholder="0"
+                            className="w-full p-1.5 border border-slate-300 rounded-lg text-sm text-right text-slate-600 outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <div className="flex flex-col gap-1">
+                            <select
+                              value={selectVal}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                updatePreviewItem(item.tempId, 'category', val === 'Other' ? '' : val);
+                              }}
+                              className="w-full p-1.5 border border-slate-300 rounded-lg text-xs font-semibold bg-white outline-none"
+                            >
+                              {categories.map((cat) => (
+                                <option key={cat} value={cat}>{cat}</option>
+                              ))}
+                            </select>
+                            {selectVal === 'Other' && (
+                              <input
+                                type="text"
+                                value={item.category === 'Other' ? '' : item.category}
+                                onChange={(e) => updatePreviewItem(item.tempId, 'category', e.target.value)}
+                                placeholder="Write category..."
+                                className="w-full p-1.5 border border-blue-300 rounded-lg text-xs font-semibold bg-blue-50/40 text-slate-800 outline-none focus:ring-2 focus:ring-blue-500"
+                              />
+                            )}
+                          </div>
+                        </td>
+                        <td className="p-2 text-center">
+                          <button
+                            type="button"
+                            onClick={() => removePreviewItem(item.tempId)}
+                            className="p-1.5 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg font-bold text-xs"
+                            title="Remove Row"
+                          >
+                            ✕
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
 
-            <div className="p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap justify-between items-center gap-3 shrink-0">
+            <div className="p-3 sm:p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap justify-between items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={addBlankPreviewRow}
-                className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-sm"
+                className="px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-xs sm:text-sm"
               >
                 + Add Row
               </button>
@@ -1698,14 +1707,14 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
                 <button
                   type="button"
                   onClick={() => setImportPreviewItems([])}
-                  className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-xl text-sm"
+                  className="px-3.5 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-xl text-xs sm:text-sm"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
                   onClick={confirmImportItems}
-                  className="px-6 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-sm shadow-sm"
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs sm:text-sm shadow-sm"
                 >
                   ✅ Import {importPreviewItems.length} Products
                 </button>
@@ -1715,7 +1724,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
         </div>
       )}
 
-      {/* OVERLAYS (Scanner and Image-to-Excel Converter Loader) */}
+      {/* OVERLAYS (Scanner and AI Image-to-Excel Converter Loader) */}
       {showBarcodeScanner && (
         <div className="fixed inset-0 bg-slate-900/95 z-[60] flex flex-col items-center justify-center p-4">
           <div className="bg-white p-4 rounded-2xl shadow-2xl w-full max-w-md relative">
@@ -1742,8 +1751,8 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
       {isConvertingImage && (
         <div className="fixed inset-0 bg-slate-900/80 z-50 flex flex-col items-center justify-center p-4 backdrop-blur-sm">
           <div className="w-16 h-16 border-4 border-purple-400 border-t-transparent rounded-full animate-spin mb-6"></div>
-          <h2 className="text-2xl font-bold text-white tracking-wider uppercase text-center">Converting Images to Excel...</h2>
-          <p className="text-slate-300 mt-2 text-center text-sm md:text-base">{conversionStage || 'Building combined spreadsheet preview before download...'}</p>
+          <h2 className="text-2xl font-bold text-white tracking-wider uppercase text-center">AI Extracting Bill Items...</h2>
+          <p className="text-slate-300 mt-2 text-center text-sm md:text-base">{conversionStage || 'Reading bill table with Gemini AI Vision...'}</p>
         </div>
       )}
 
@@ -1762,7 +1771,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
             <button
               onClick={() => imageToExcelRef.current.click()}
               className="flex-1 bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-700 font-bold py-2 px-3 md:px-4 rounded-l-xl transition-colors shadow-sm flex items-center justify-center gap-2 text-sm md:text-base whitespace-nowrap"
-              title="Select one or multiple bill images to merge into a single Excel sheet"
+              title="Select one or multiple bill images to extract into a combined Excel sheet using AI"
             >
               📊 Image to Excel
             </button>
@@ -1770,7 +1779,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
               type="button"
               onClick={handleConfigureVisionKey}
               className="bg-purple-100 hover:bg-purple-200 border border-l-0 border-purple-200 text-purple-800 font-bold px-2.5 rounded-r-xl transition-colors shadow-sm text-xs md:text-sm"
-              title="Configure optional AI Vision API Key for Image-to-Excel"
+              title="Configure Gemini AI API Key for Image-to-Excel"
             >
               🔑
             </button>
@@ -1792,18 +1801,166 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
           {isEditing && <button type="button" onClick={resetForm} className="text-xs md:text-sm font-bold text-blue-600 underline">Cancel Edit</button>}
         </div>
         
-        <form onSubmit={handleSaveProduct} className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-11 gap-3 md:gap-4 items-end">
+        <form onSubmit={handleSaveProduct} className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-12 gap-3 md:gap-4 items-end">
           
           <div className="lg:col-span-2">
             <label className="block text-[10px] md:text-xs font-bold text-slate-500 uppercase mb-1">Product Name *</label>
             <input ref={nameRef} onKeyDown={e => handleKeyDown(e, mrpRef)} required type="text" value={name} onChange={e => setName(e.target.value)} className="w-full p-2 md:p-2.5 text-sm md:text-base border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50" />
           </div>
 
-          <div className="lg:col-span-1">
+          <div className={category === 'Other' ? 'lg:col-span-2' : 'lg:col-span-1'}>
             <label className="block text-[10px] md:text-xs font-bold text-slate-500 uppercase mb-1">Category</label>
-            <select value={category} onChange={e => setCategory(e.target.value)} className="w-full p-2 md:p-2.5 text-sm md:text-base border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50">
-              {categories.map(cat => <option key={cat} value={cat}>{cat}</option>)}
-            </select>
+            <div className="flex gap-1.5">
+              <div ref={categoryDropdownRef} className="relative flex-1 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCategoryDropdownOpen((prev) => !prev);
+                    setIsMeasureDropdownOpen(false);
+                  }}
+                  className="w-full p-2 md:p-2.5 text-sm md:text-base border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50 text-slate-800 flex items-center justify-between gap-1 text-left"
+                >
+                  <span className="truncate">{category}</span>
+                  <svg className="w-4 h-4 text-slate-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                  </svg>
+                </button>
+
+                {isCategoryDropdownOpen && (
+                  <div className="absolute left-0 top-full mt-1 z-40 min-w-[175px] w-full max-h-60 overflow-y-auto bg-white border border-slate-300 rounded-xl shadow-lg py-1">
+                    {categories.map((cat) => {
+                      const isSelected = category === cat;
+                      const isOther = cat === 'Other';
+                      return (
+                        <div
+                          key={cat}
+                          onClick={() => {
+                            setCategory(cat);
+                            setIsCategoryDropdownOpen(false);
+                            if (isOther) {
+                              setTimeout(() => customCategoryRef.current?.focus(), 30);
+                            }
+                          }}
+                          className={`flex items-center justify-between gap-2 px-3 py-2 text-sm cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-blue-50 text-blue-700 font-bold'
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span className="truncate">{cat}</span>
+                          {!isOther && (
+                            <button
+                              type="button"
+                              onClick={(e) => handleDeleteCategoryOption(e, cat)}
+                              className="w-5 h-5 flex items-center justify-center rounded text-slate-400 hover:text-red-600 hover:bg-red-50 text-xs font-bold shrink-0 transition-colors"
+                              title={`Remove "${cat}" from dropdown`}
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {category === 'Other' && (
+                <input
+                  ref={customCategoryRef}
+                  type="text"
+                  required
+                  placeholder="Write category..."
+                  value={customCategory}
+                  onChange={(e) => setCustomCategory(e.target.value)}
+                  onKeyDown={(e) => handleKeyDown(e, mrpRef)}
+                  className="w-28 sm:w-32 p-2 md:p-2.5 text-sm md:text-base border border-blue-300 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 bg-white font-semibold text-slate-800"
+                />
+              )}
+            </div>
+          </div>
+
+          <div className={category === 'Other' && !hasMeasureSubInput ? 'lg:col-span-1' : 'lg:col-span-2'}>
+            <label className="block text-[10px] md:text-xs font-bold text-indigo-700 uppercase mb-1">Measure</label>
+            <div className="flex gap-1.5">
+              <div ref={measureDropdownRef} className="relative flex-1 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMeasureDropdownOpen((prev) => !prev);
+                    setIsCategoryDropdownOpen(false);
+                  }}
+                  className="w-full p-2 md:p-2.5 text-sm md:text-base border border-indigo-300 rounded-lg outline-none focus:ring-2 focus:ring-indigo-500 bg-indigo-50/60 text-indigo-900 font-semibold flex items-center justify-between gap-1 text-left"
+                >
+                  <span className="truncate">{activeMeasureLabel}</span>
+                  <svg className="w-4 h-4 text-indigo-600 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                  </svg>
+                </button>
+
+                {isMeasureDropdownOpen && (
+                  <div className="absolute left-0 top-full mt-1 z-40 min-w-[175px] w-full max-h-60 overflow-y-auto bg-white border border-indigo-200 rounded-xl shadow-lg py-1">
+                    {measureOptions.map((opt) => {
+                      const isSelected = measureType === opt.value;
+                      const isOther = opt.value === 'other';
+                      return (
+                        <div
+                          key={opt.value}
+                          onClick={() => {
+                            setMeasureType(opt.value);
+                            setIsMeasureDropdownOpen(false);
+                            if (isOther) {
+                              setTimeout(() => customMeasureRef.current?.focus(), 30);
+                            }
+                          }}
+                          className={`flex items-center justify-between gap-2 px-3 py-2 text-sm cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-indigo-50 text-indigo-800 font-bold'
+                              : 'text-slate-700 hover:bg-slate-100 font-medium'
+                          }`}
+                        >
+                          <span className="truncate">{opt.label}</span>
+                          {!isOther && (
+                            <button
+                              type="button"
+                              onClick={(e) => handleDeleteMeasureOption(e, opt.value)}
+                              className="w-5 h-5 flex items-center justify-center rounded text-slate-400 hover:text-red-600 hover:bg-red-50 text-xs font-bold shrink-0 transition-colors"
+                              title={`Remove "${opt.label}" from dropdown`}
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {measureType === 'weights' && (
+                <select
+                  value={weightUnit}
+                  onChange={(e) => setWeightUnit(e.target.value)}
+                  className="w-20 p-2 md:p-2.5 text-sm md:text-base border border-indigo-300 rounded-lg outline-none focus:ring-2 focus:ring-indigo-500 bg-white text-indigo-900 font-bold"
+                  title="Select weight unit"
+                >
+                  <option value="kg">kg</option>
+                  <option value="gram">gram</option>
+                </select>
+              )}
+
+              {measureType === 'other' && (
+                <input
+                  ref={customMeasureRef}
+                  type="text"
+                  placeholder="e.g. roll"
+                  value={customMeasure}
+                  onChange={(e) => setCustomMeasure(e.target.value)}
+                  onKeyDown={(e) => handleKeyDown(e, mrpRef)}
+                  className="w-24 p-2 md:p-2.5 text-sm md:text-base border border-indigo-300 rounded-lg outline-none focus:ring-2 focus:ring-indigo-500 bg-white font-semibold"
+                />
+              )}
+            </div>
           </div>
           
           <div className="lg:col-span-1">
@@ -1817,13 +1974,28 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
           </div>
           
           <div className="lg:col-span-1">
-            <label className="block text-[10px] md:text-xs font-bold text-slate-500 uppercase mb-1">Sale Price *</label>
+            <label className="block text-[10px] md:text-xs font-bold text-slate-500 uppercase mb-1">
+              Sale {activeMeasureUnit !== 'pcs' ? `/${activeMeasureUnit}` : 'Price'} *
+            </label>
             <input ref={priceRef} onKeyDown={e => handleKeyDown(e, stockRef)} required type="number" step="0.01" value={price} onChange={e => setPrice(e.target.value)} className="w-full p-2 md:p-2.5 text-sm md:text-base border border-emerald-300 rounded-lg outline-none focus:ring-2 focus:ring-emerald-500 bg-emerald-50 text-emerald-700 font-bold" />
           </div>
 
           <div className="lg:col-span-1">
-            <label className="block text-[10px] md:text-xs font-bold text-slate-500 uppercase mb-1">Stock</label>
-            <input ref={stockRef} onKeyDown={e => handleKeyDown(e, barcodeInputRef)} type="number" value={stock} onChange={e => setStock(e.target.value)} className="w-full p-2 md:p-2.5 text-sm md:text-base border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50" />
+            <label className="block text-[10px] md:text-xs font-bold text-slate-500 uppercase mb-1">
+              Stock ({activeMeasureUnit})
+            </label>
+            <input
+              ref={stockRef}
+              onKeyDown={e => handleKeyDown(e, barcodeInputRef)}
+              type="number"
+              inputMode="decimal"
+              step="any"
+              min="0"
+              placeholder={activeMeasureUnit === 'pcs' ? '20' : '18.5'}
+              value={stock}
+              onChange={e => setStock(e.target.value)}
+              className="w-full p-2 md:p-2.5 text-sm md:text-base border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50"
+            />
           </div>
 
           <div className="lg:col-span-2">
@@ -1835,8 +2007,8 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
             </div>
           </div>
 
-          <div className="lg:col-span-2 flex flex-col justify-end">
-            <button ref={submitBtnRef} type="submit" className={`w-full ${isEditing ? 'bg-orange-500' : 'bg-blue-600'} text-white font-bold py-2 md:py-2.5 text-sm md:text-base rounded-lg transition-colors h-[38px] md:h-[46px] shadow-sm whitespace-nowrap`}>
+          <div className="lg:col-span-1 flex flex-col justify-end">
+            <button ref={submitBtnRef} type="submit" className={`w-full ${isEditing ? 'bg-orange-500' : 'bg-blue-600'} text-white font-bold py-2 md:py-2.5 px-2 text-sm md:text-base rounded-lg transition-colors h-[38px] md:h-[46px] shadow-sm whitespace-nowrap`}>
               {isEditing ? 'Update' : '+ Add'}
             </button>
           </div>
@@ -1861,7 +2033,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
             </select>
             <select value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)} className="flex-1 min-w-[110px] px-2 py-1.5 md:py-2 border border-slate-300 rounded-lg text-xs md:text-sm font-semibold outline-none bg-white">
               <option value="all">All Cats</option>
-              {categories.map(cat => <option key={cat} value={cat}>{cat}</option>)}
+              {namedCategories.map(cat => <option key={cat} value={cat}>{cat}</option>)}
             </select>
           </div>
         </div>
@@ -1879,7 +2051,8 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filteredProducts.map((p) => {
-                const currentStock = Number(p.stock) || 0;
+                const currentStock = roundQty(p.stock);
+                const unitLabel = formatMeasureUnit(p.measure);
                 let rowBg = "hover:bg-slate-50";
                 if (currentStock <= 0) rowBg = "bg-red-50 hover:bg-red-100";
                 else if (currentStock <= 5) rowBg = "bg-yellow-50 hover:bg-yellow-100";
@@ -1890,6 +2063,7 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
                       <div className="font-bold text-slate-800 truncate max-w-[150px] md:max-w-xs">{p.name}</div>
                       <div className="flex flex-wrap items-center gap-2 mt-1">
                         <span className="bg-blue-100 text-blue-600 text-[9px] font-bold px-1.5 py-0.5 rounded uppercase">{p.category || 'Other'}</span>
+                        <span className="bg-indigo-100 text-indigo-700 text-[9px] font-bold px-1.5 py-0.5 rounded">{unitLabel}</span>
                         <span className="text-[9px] md:text-[10px] text-slate-400 font-mono">#{p.barcode}</span>
                         {Number(p.purchasePrice) > 0 && (
                           <span className="text-[9px] md:text-[10px] bg-amber-100 text-amber-800 font-semibold px-1.5 py-0.5 rounded">
@@ -1899,16 +2073,21 @@ export default function Inventory({ products = [], setProducts, storeDetails, is
                       </div>
                     </td>
                     <td className="p-3 md:p-4 text-center">
-                      <span className={`px-2 md:px-3 py-1 rounded-full text-[10px] md:text-xs font-bold ${
+                      <span className={`px-2.5 md:px-3 py-1 rounded-full text-[10px] md:text-xs font-bold whitespace-nowrap ${
                         currentStock <= 0 ? 'bg-red-600 text-white' : 
                         currentStock <= 5 ? 'bg-yellow-500 text-white' : 
-                        'bg-slate-200 text-slate-600'
+                        'bg-slate-200 text-slate-700'
                       }`}>
-                        {currentStock}
+                        {formatStockQty(currentStock)}/{unitLabel}
                       </span>
                     </td>
                     <td className="p-3 md:p-4 text-right font-semibold text-slate-400 line-through text-xs md:text-sm">₹{p.mrp || p.price}</td>
-                    <td className="p-3 md:p-4 text-right font-bold text-emerald-600">₹{Number(p.price).toFixed(2)}</td>
+                    <td className="p-3 md:p-4 text-right font-bold text-emerald-600">
+                      ₹{Number(p.price).toFixed(2)}
+                      {unitLabel !== 'pcs' && (
+                        <span className="text-[10px] font-semibold text-slate-500 ml-0.5">/{unitLabel}</span>
+                      )}
+                    </td>
                     <td className="p-3 md:p-4 text-center space-x-1 md:space-x-2 whitespace-nowrap">
                       <button onClick={() => { addToPrintQueue(p); setShowPrintStudio(true); }} className="p-1 md:p-1.5 bg-indigo-50 text-indigo-600 rounded transition-colors text-xs md:text-base" title="Print Labels">🖨️</button>
                       <button onClick={() => editProduct(p)} className="p-1 md:p-1.5 bg-blue-50 text-blue-600 rounded transition-colors text-xs md:text-base" title="Edit">✏️</button>

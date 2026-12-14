@@ -8,6 +8,25 @@ import { db } from './firebase';
 import { printReceipt, getReceiptFooterLines } from './utils/printer';
 
 const roundAmt = (val) => Math.round(Number(val) || 0) || 0;
+const roundQty = (val) => Math.round((Number(val) || 0) * 1000) / 1000;
+
+const formatMeasureUnit = (rawMeasure) => {
+  const trimmed = String(rawMeasure || '').trim();
+  if (!trimmed) return 'pcs';
+  const lower = trimmed.toLowerCase();
+  if (lower === 'pcs' || lower === 'pc' || lower === 'piece' || lower === 'pieces') return 'pcs';
+  if (lower === 'meters' || lower === 'meter' || lower === 'met' || lower === 'mtr' || lower === 'm') return 'met';
+  if (lower === 'packets' || lower === 'packet' || lower === 'pkt' || lower === 'pkts') return 'pkt';
+  if (lower === 'box' || lower === 'boxes') return 'box';
+  if (lower === 'weights' || lower === 'weight') return 'kg';
+  return trimmed;
+};
+
+const formatReceiptQty = (quantity, measure) => {
+  const qtyNum = roundQty(quantity);
+  const unit = formatMeasureUnit(measure);
+  return unit !== 'pcs' ? `${qtyNum}/${unit}` : `${qtyNum}`;
+};
 
 const BILLED_CARTS_STORAGE_KEY = 'shoppos_daily_billed_cart_numbers_v2';
 
@@ -91,6 +110,63 @@ const isSameProduct = (p, item) => {
   if (p.id !== undefined && item.id !== undefined && String(p.id) === String(item.id)) return true;
   if (p.barcode && item.barcode && String(p.barcode).trim() === String(item.barcode).trim()) return true;
   return false;
+};
+
+const QuantityInput = ({ value, onCommit, compact = false }) => {
+  const [text, setText] = useState(String(roundQty(value)));
+  const [isFocused, setIsFocused] = useState(false);
+
+  useEffect(() => {
+    if (!isFocused) {
+      setText(String(roundQty(value)));
+    }
+  }, [value, isFocused]);
+
+  const handleChange = (e) => {
+    const raw = e.target.value;
+    if (!/^\d*\.?\d*$/.test(raw)) return;
+    setText(raw);
+    const num = parseFloat(raw);
+    if (!isNaN(num) && num > 0 && !raw.endsWith('.')) {
+      onCommit(roundQty(num), false);
+    }
+  };
+
+  const handleBlur = () => {
+    setIsFocused(false);
+    const num = parseFloat(text);
+    if (isNaN(num) || num <= 0) {
+      setText(String(roundQty(value)));
+    } else {
+      const finalQty = onCommit(roundQty(num), true);
+      setText(String(roundQty(finalQty ?? num)));
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={text}
+      onFocus={(e) => {
+        setIsFocused(true);
+        e.target.select();
+      }}
+      onChange={handleChange}
+      onBlur={handleBlur}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.target.blur();
+        }
+      }}
+      className={
+        compact
+          ? 'w-11 px-1 py-0.5 text-center font-semibold text-[11px] bg-white border border-slate-300 rounded focus:ring-1 focus:ring-blue-500 outline-none'
+          : 'w-14 px-1.5 py-0.5 text-center font-semibold text-sm bg-white border border-slate-300 rounded-md focus:ring-2 focus:ring-blue-500 outline-none'
+      }
+    />
+  );
 };
 
 const CameraScanner = ({ onScan, onClose }) => {
@@ -225,17 +301,17 @@ export default function Dashboard({
     carts.forEach(cart => {
       const originalBill = getOriginalBill(cart);
       const itemInCart = cart.invoice.find(i => String(i.id) === String(productId));
-      const currentQty = itemInCart ? (Number(itemInCart.quantity) || 0) : 0;
+      const currentQty = itemInCart ? roundQty(itemInCart.quantity) : 0;
       
       if (originalBill) {
         const originalItem = originalBill.items.find(i => String(i.id) === String(productId));
-        const originalQty = originalItem ? (Number(originalItem.quantity) || 0) : 0;
-        reservedInCarts += (currentQty - originalQty);
+        const originalQty = originalItem ? roundQty(originalItem.quantity) : 0;
+        reservedInCarts = roundQty(reservedInCarts + (currentQty - originalQty));
       } else {
-        reservedInCarts += currentQty;
+        reservedInCarts = roundQty(reservedInCarts + currentQty);
       }
     });
-    return (Number(originalStock) || 0) - reservedInCarts;
+    return roundQty((Number(originalStock) || 0) - reservedInCarts);
   };
 
   const getCartSummary = (cart) => {
@@ -245,7 +321,7 @@ export default function Dashboard({
     const cDiscountAmount = roundAmt(cRawSubtotal * (cDiscountRate / 100));
     const cGstAmount = roundAmt(cRawSubtotal * (cGstRate / 100));
     const cTotal = roundAmt(cRawSubtotal - cDiscountAmount + cGstAmount);
-    const cTotalQty = cart.invoice.reduce((sum, item) => sum + item.quantity, 0);
+    const cTotalQty = roundQty(cart.invoice.reduce((sum, item) => sum + item.quantity, 0));
     return { cTotal, cTotalQty };
   };
 
@@ -259,7 +335,7 @@ export default function Dashboard({
   const gstAmount = roundAmt(rawSubtotal * (safeGstRate / 100));
   const total = roundAmt(rawSubtotal - discountAmount + gstAmount);
   const totalSavings = roundAmt((rawTotalMrp - rawSubtotal) + discountAmount);
-  const totalQty = activeCart.invoice.reduce((sum, item) => sum + item.quantity, 0);
+  const totalQty = roundQty(activeCart.invoice.reduce((sum, item) => sum + item.quantity, 0));
 
   const hasCustomerDetails = Boolean(activeCart.customerName && activeCart.customerName.trim().length > 0);
   const isMultiPayment = activeCart.paymentMethod === 'Multi';
@@ -372,8 +448,8 @@ export default function Dashboard({
             : null,
           items: activeCart.invoice.map((item) => ({
             name: item.name,
-            unit: 'pc',
-            qty: item.quantity,
+            unit: formatMeasureUnit(item.measure),
+            qty: roundQty(item.quantity),
             mrp: roundAmt(item.basePrice || item.price),
             rate: roundAmt(item.price),
             total: roundAmt(item.price * item.quantity),
@@ -505,7 +581,7 @@ export default function Dashboard({
         if (existingItemIndex >= 0) {
           mergedInvoice[existingItemIndex] = {
             ...mergedInvoice[existingItemIndex],
-            quantity: mergedInvoice[existingItemIndex].quantity + sourceItem.quantity
+            quantity: roundQty(mergedInvoice[existingItemIndex].quantity + sourceItem.quantity)
           };
         } else {
           mergedInvoice.push(sourceItem);
@@ -569,12 +645,54 @@ export default function Dashboard({
       return; 
     }
 
+    const addStep = availableStock >= 1 ? 1 : availableStock;
+
     setCarts(prevCarts => prevCarts.map(c => c.id === targetCartId ? {
       ...c, 
       invoice: c.invoice.find(i => String(i.id) === String(product.id))
-        ? c.invoice.map(i => String(i.id) === String(product.id) ? { ...i, quantity: i.quantity + 1 } : i)
-        : [...c.invoice, { ...product, quantity: 1, basePrice: product.mrp || product.price }]
+        ? c.invoice.map(i => String(i.id) === String(product.id) ? { ...i, quantity: roundQty(i.quantity + addStep) } : i)
+        : [
+            ...c.invoice,
+            {
+              ...product,
+              measure: formatMeasureUnit(product.measure),
+              quantity: addStep,
+              basePrice: product.mrp || product.price,
+            }
+          ]
     } : c));
+  };
+
+  const setCartItemExactQuantity = (targetCartId, id, requestedQty, enforceAlert = false) => {
+    const targetCart = carts.find(c => c.id === targetCartId);
+    if (!targetCart) return requestedQty;
+    const cartItem = targetCart.invoice.find(i => String(i.id) === String(id));
+    if (!cartItem) return requestedQty;
+
+    let safeQty = Math.max(0.001, roundQty(requestedQty));
+    const inventoryProduct = products.find(p => String(p.id) === String(id));
+
+    if (inventoryProduct) {
+      const availableForIncrease = getAvailableStock(id, inventoryProduct.stock);
+      const maxAllowed = roundQty(cartItem.quantity + availableForIncrease);
+      if (safeQty > maxAllowed) {
+        if (enforceAlert) {
+          alert(`Out of stock! Available stock: ${maxAllowed}/${formatMeasureUnit(inventoryProduct.measure)}`);
+        }
+        safeQty = Math.max(0.001, maxAllowed);
+      }
+    }
+
+    if (targetCartId !== activeCartId) {
+      setActiveCartId(targetCartId);
+    }
+
+    setCarts(prevCarts => prevCarts.map(c => c.id === targetCartId ? {
+      ...c,
+      invoice: c.invoice.map(item => String(item.id) === String(id) ? { ...item, quantity: safeQty } : item)
+    } : c));
+
+    return safeQty;
   };
 
   const updateCartItemQuantity = (targetCartId, id, delta) => {
@@ -596,7 +714,10 @@ export default function Dashboard({
     }
 
     setCarts(prevCarts => prevCarts.map(c => c.id === targetCartId ? {
-      ...c, invoice: c.invoice.map(item => String(item.id) === String(id) ? { ...item, quantity: item.quantity + delta } : item)
+      ...c,
+      invoice: c.invoice.map(item =>
+        String(item.id) === String(id) ? { ...item, quantity: roundQty(item.quantity + delta) } : item
+      )
     } : c));
   };
 
@@ -621,7 +742,15 @@ export default function Dashboard({
     if (targetCartId !== activeCartId) {
       setActiveCartId(targetCartId);
     }
-    setEditItemModal({ ...item, targetCartId, basePrice: item.basePrice || item.price, newPrice: item.price, discountType: item.itemDiscountType || 'Rs', discountValue: item.itemDiscountValue || '' });
+    setEditItemModal({
+      ...item,
+      targetCartId,
+      editQty: String(roundQty(item.quantity)),
+      basePrice: item.basePrice || item.price,
+      newPrice: item.price,
+      discountType: item.itemDiscountType || 'Rs',
+      discountValue: item.itemDiscountValue || ''
+    });
   };
 
   const handleItemDiscountChange = (type, value) => {
@@ -642,10 +771,26 @@ export default function Dashboard({
   const saveItemEdit = () => {
     const finalPrice = roundAmt(editItemModal.newPrice);
     if (isNaN(finalPrice) || finalPrice < 0) return alert("Please enter a valid price.");
+    const parsedQty = parseFloat(editItemModal.editQty);
+    if (isNaN(parsedQty) || parsedQty <= 0) return alert("Please enter a valid quantity.");
+
     const targetCartId = editItemModal.targetCartId || activeCart.id;
+    const safeQty = setCartItemExactQuantity(targetCartId, editItemModal.id, parsedQty, true);
+
     setCarts(prevCarts => prevCarts.map(c => c.id === targetCartId ? {
       ...c,
-      invoice: c.invoice.map(item => String(item.id) === String(editItemModal.id) ? { ...item, price: finalPrice, itemDiscountType: editItemModal.discountType, itemDiscountValue: editItemModal.discountValue, basePrice: editItemModal.basePrice } : item)
+      invoice: c.invoice.map(item =>
+        String(item.id) === String(editItemModal.id)
+          ? {
+              ...item,
+              quantity: safeQty,
+              price: finalPrice,
+              itemDiscountType: editItemModal.discountType,
+              itemDiscountValue: editItemModal.discountValue,
+              basePrice: editItemModal.basePrice
+            }
+          : item
+      )
     } : c));
     setEditItemModal(null);
   };
@@ -694,7 +839,7 @@ export default function Dashboard({
   };
 
   const createNewProduct = () => {
-    const newProduct = { id: Date.now(), name: search, price: 0, stock: 100, barcode: Date.now().toString().slice(-10) };
+    const newProduct = { id: Date.now(), name: search, measure: 'pcs', price: 0, stock: 100, barcode: Date.now().toString().slice(-10) };
     setProducts(prev => [...prev, newProduct]);
     setTimeout(() => addToInvoice(newProduct), 0);
     setSearch('');
@@ -835,14 +980,14 @@ export default function Dashboard({
       activeCart.invoice.forEach(cartItem => {
         const idx = updatedProducts.findIndex(p => isSameProduct(p, cartItem));
         if (idx !== -1) {
-          let qtyToDeduct = Number(cartItem.quantity) || 0;
+          let qtyToDeduct = roundQty(cartItem.quantity);
           if (originalBill) {
              const originalItem = originalBill.items.find(i => isSameProduct(i, cartItem));
-             const originalQty = originalItem ? (Number(originalItem.quantity) || 0) : 0;
-             qtyToDeduct = (Number(cartItem.quantity) || 0) - originalQty; 
+             const originalQty = originalItem ? roundQty(originalItem.quantity) : 0;
+             qtyToDeduct = roundQty(roundQty(cartItem.quantity) - originalQty); 
           }
-          const currentStock = Number(updatedProducts[idx].stock) || 0;
-          const newStock = Math.max(0, currentStock - qtyToDeduct);
+          const currentStock = roundQty(updatedProducts[idx].stock);
+          const newStock = Math.max(0, roundQty(currentStock - qtyToDeduct));
           updatedProducts[idx] = { ...updatedProducts[idx], stock: newStock };
         }
       });
@@ -853,10 +998,10 @@ export default function Dashboard({
             if (!stillInCart) {
                const idx = updatedProducts.findIndex(p => isSameProduct(p, origItem));
                if (idx !== -1) {
-                 const currentStock = Number(updatedProducts[idx].stock) || 0;
+                 const currentStock = roundQty(updatedProducts[idx].stock);
                  updatedProducts[idx] = {
                    ...updatedProducts[idx],
-                   stock: currentStock + (Number(origItem.quantity) || 0)
+                   stock: roundQty(currentStock + roundQty(origItem.quantity))
                  };
                }
             }
@@ -955,10 +1100,30 @@ export default function Dashboard({
               <h3 className="font-bold text-xl text-slate-800 mb-1">Edit Item</h3>
               <p className="text-sm font-semibold text-blue-600 mb-4">{editItemModal.name}</p>
 
-              <div className="space-y-5">
+              <div className="space-y-4">
                 <div className="flex justify-between items-center bg-slate-50 p-3 rounded-lg border border-slate-200">
                   <span className="text-sm font-bold text-slate-500 uppercase tracking-wider">Original Price</span>
                   <span className="font-bold text-slate-800 text-lg">Rs {roundAmt(editItemModal.basePrice)}</span>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">
+                    Quantity ({formatMeasureUnit(editItemModal.measure)})
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      step="any"
+                      min="0.001"
+                      value={editItemModal.editQty}
+                      onChange={(e) => setEditItemModal({ ...editItemModal, editQty: e.target.value })}
+                      className="flex-1 p-2.5 font-bold text-lg text-slate-800 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
+                    />
+                    <span className="px-3 py-2.5 bg-indigo-50 border border-indigo-200 text-indigo-800 font-bold rounded-lg text-sm">
+                      {formatMeasureUnit(editItemModal.measure)}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="border-t border-slate-200 pt-4">
@@ -971,7 +1136,9 @@ export default function Dashboard({
                 </div>
 
                 <div className="border-t border-slate-200 pt-4">
-                  <label className="block text-xs font-bold text-slate-500 uppercase mb-2">Final Unit Price (Rs)</label>
+                  <label className="block text-xs font-bold text-slate-500 uppercase mb-2">
+                    Final Unit Price (Rs / {formatMeasureUnit(editItemModal.measure)})
+                  </label>
                   <input type="number" step="1" value={editItemModal.newPrice} onChange={(e) => handleItemPriceChange(e.target.value)} className="w-full p-3 font-bold text-lg text-emerald-700 border border-emerald-300 bg-emerald-50 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none" />
                 </div>
               </div>
@@ -1039,25 +1206,27 @@ export default function Dashboard({
                 )}
 
                 <div className="flex justify-between font-bold text-black mb-1 uppercase" style={{ fontSize: receiptTextSize }}>
-                  <span className="w-[35%]">ITEM</span>
-                  <span className="w-[15%] text-center">QTY</span>
-                  <span className="w-[15%] text-center">MRP</span>
-                  <span className="w-[15%] text-center">RATE</span>
+                  <span className="w-[33%]">ITEM</span>
+                  <span className="w-[19%] text-center">QTY</span>
+                  <span className="w-[14%] text-center">MRP</span>
+                  <span className="w-[14%] text-center">RATE</span>
                   <span className="w-[20%] text-right">TOTAL</span>
                 </div>
                 <div className="border-b border-dashed border-black mb-2"></div>
                 
                 <div className="space-y-2 mb-2 text-slate-800" style={{ fontSize: receiptTextSize }}>
                   {activeCart.invoice.map(item => {
-                    let itemName = item.name + (receiptConfig?.showMeasuringUnit ? " (pc)" : "");
-                    let mrp = roundAmt(item.basePrice || item.price);
-                    let rate = roundAmt(item.price);
-                    let itemTotal = roundAmt(item.price * item.quantity);
+                    const unit = formatMeasureUnit(item.measure);
+                    const itemName = item.name + (receiptConfig?.showMeasuringUnit ? ` (${unit})` : "");
+                    const qtyText = formatReceiptQty(item.quantity, unit);
+                    const mrp = roundAmt(item.basePrice || item.price);
+                    const rate = roundAmt(item.price);
+                    const itemTotal = roundAmt(item.price * item.quantity);
                     return (
                       <div key={item.id} className="flex justify-between items-start">
-                        <span className="w-[35%] pr-1 break-words">{itemName}</span>
-                        <span className="w-[15%] text-center">{item.quantity}</span>
-                        <span className="w-[15%] text-center">
+                        <span className="w-[33%] pr-1 break-words">{itemName}</span>
+                        <span className="w-[19%] text-center whitespace-nowrap">{qtyText}</span>
+                        <span className="w-[14%] text-center">
                           {receiptConfig?.showMrp ? (
                             <span className="relative inline-block px-0.5 text-slate-700">
                               {mrp}
@@ -1079,7 +1248,7 @@ export default function Dashboard({
                             '-'
                           )}
                         </span>
-                        <span className="w-[15%] text-center">{rate}</span>
+                        <span className="w-[14%] text-center">{rate}</span>
                         <span className="w-[20%] text-right">{itemTotal}</span>
                       </div>
                     );
@@ -1327,57 +1496,67 @@ export default function Dashboard({
                             Empty cart
                           </div>
                         ) : (
-                          cart.invoice.map((item) => (
-                            <div
-                              key={item.id}
-                              onClick={(e) => e.stopPropagation()}
-                              className="bg-white/90 border border-slate-100 rounded-lg px-2 py-1.5 text-xs"
-                            >
-                              <div className="flex justify-between items-start gap-1">
-                                <span className="font-medium text-slate-800 truncate">{item.name}</span>
-                                <span className="font-bold text-slate-900 shrink-0">
-                                  Rs {roundAmt(item.price * item.quantity)}
-                                </span>
-                              </div>
-                              <div className="flex items-center justify-between mt-1">
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => updateCartItemQuantity(cart.id, item.id, -1)}
-                                    className="w-5 h-5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold flex items-center justify-center text-[11px]"
-                                  >
-                                    -
-                                  </button>
-                                  <span className="font-semibold text-[11px] w-3 text-center">{item.quantity}</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => updateCartItemQuantity(cart.id, item.id, 1)}
-                                    className="w-5 h-5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold flex items-center justify-center text-[11px]"
-                                  >
-                                    +
-                                  </button>
+                          cart.invoice.map((item) => {
+                            const unit = formatMeasureUnit(item.measure);
+                            return (
+                              <div
+                                key={item.id}
+                                onClick={(e) => e.stopPropagation()}
+                                className="bg-white/90 border border-slate-100 rounded-lg px-2 py-1.5 text-xs"
+                              >
+                                <div className="flex justify-between items-start gap-1">
+                                  <span className="font-medium text-slate-800 truncate">{item.name}</span>
+                                  <span className="font-bold text-slate-900 shrink-0">
+                                    Rs {roundAmt(item.price * item.quantity)}
+                                  </span>
                                 </div>
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditModal(item, cart.id)}
-                                    className="text-blue-600 hover:bg-blue-50 px-1 rounded text-[10px] font-bold"
-                                    title="Edit Price & Discount"
-                                  >
-                                    ✏️
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => removeCartItem(cart.id, item.id)}
-                                    className="text-red-400 hover:text-red-600 px-1 text-[10px] font-bold"
-                                    title="Remove Item"
-                                  >
-                                    ✕
-                                  </button>
+                                <div className="flex items-center justify-between mt-1 gap-1">
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => updateCartItemQuantity(cart.id, item.id, -1)}
+                                      className="w-5 h-5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold flex items-center justify-center text-[11px] shrink-0"
+                                    >
+                                      -
+                                    </button>
+                                    <QuantityInput
+                                      compact
+                                      value={item.quantity}
+                                      onCommit={(val, enforce) => setCartItemExactQuantity(cart.id, item.id, val, enforce)}
+                                    />
+                                    {unit !== 'pcs' && (
+                                      <span className="text-[10px] font-bold text-indigo-700">/{unit}</span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => updateCartItemQuantity(cart.id, item.id, 1)}
+                                      className="w-5 h-5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold flex items-center justify-center text-[11px] shrink-0"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditModal(item, cart.id)}
+                                      className="text-blue-600 hover:bg-blue-50 px-1 rounded text-[10px] font-bold"
+                                      title="Edit Quantity, Price & Discount"
+                                    >
+                                      ✏️
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => removeCartItem(cart.id, item.id)}
+                                      className="text-red-400 hover:text-red-600 px-1 text-[10px] font-bold"
+                                      title="Remove Item"
+                                    >
+                                      ✕
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
-                            </div>
-                          ))
+                            );
+                          })
                         )}
                       </div>
                     </div>
@@ -1429,6 +1608,7 @@ export default function Dashboard({
               <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3 lg:overflow-y-auto pr-1 pb-2 lg:pb-4 lg:flex-1">
                 {filteredProducts.map((product) => {
                   const availableStock = getAvailableStock(product.id, product.stock);
+                  const unitLabel = formatMeasureUnit(product.measure);
                   
                   let cardBg = "bg-white border-slate-200 hover:border-blue-500";
                   if (availableStock <= 0) cardBg = "bg-red-100 border-red-300 opacity-70 cursor-not-allowed";
@@ -1445,12 +1625,17 @@ export default function Dashboard({
                           {product.name}
                         </h3>
                         <div className="flex flex-col xl:flex-row xl:justify-between xl:items-center mt-2 gap-1">
-                          <span className="text-base font-bold text-slate-900">Rs {roundAmt(product.price)}</span>
+                          <span className="text-base font-bold text-slate-900">
+                            Rs {roundAmt(product.price)}
+                            {unitLabel !== 'pcs' && (
+                              <span className="text-xs font-semibold text-slate-500">/{unitLabel}</span>
+                            )}
+                          </span>
                           <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md inline-block w-max
                             ${availableStock <= 0 ? 'bg-red-600 text-white' : 
                               availableStock <= 5 ? 'bg-yellow-600 text-white' : 
-                              'bg-slate-100 text-slate-500'}`}>
-                            Stock: {availableStock}
+                              'bg-slate-100 text-slate-600'}`}>
+                            Stock: {availableStock}/{unitLabel}
                           </span>
                         </div>
                       </div>
@@ -1475,38 +1660,49 @@ export default function Dashboard({
                   <p className="text-sm">Click products or scan to add.</p>
                 </div>
               ) : (
-                activeCart.invoice.map((item) => (
-                  <div key={item.id} className="flex flex-col xl:flex-row justify-between items-start xl:items-center p-3 bg-slate-50 rounded-lg border border-slate-100 gap-2">
-                    <div className="flex-1 w-full break-words pr-2">
-                      <p className="font-semibold text-slate-800 text-sm">{item.name}</p>
-                      <p className="text-[10px] text-slate-400 font-mono mb-1">#{item.barcode}</p>
-                      
-                      <div className="flex flex-col items-start gap-1">
-                        <div className="flex items-center gap-2 text-xs text-slate-500">
-                          Rs {roundAmt(item.price)} / each
-                          <button onClick={() => openEditModal(item)} className="text-blue-600 bg-blue-50 hover:bg-blue-600 hover:text-white transition-colors text-[10px] font-bold px-2 py-0.5 rounded" title="Edit Price & Discount">✏️ Edit</button>
+                activeCart.invoice.map((item) => {
+                  const unit = formatMeasureUnit(item.measure);
+                  return (
+                    <div key={item.id} className="flex flex-col xl:flex-row justify-between items-start xl:items-center p-3 bg-slate-50 rounded-lg border border-slate-100 gap-2">
+                      <div className="flex-1 w-full break-words pr-2">
+                        <p className="font-semibold text-slate-800 text-sm">{item.name}</p>
+                        <p className="text-[10px] text-slate-400 font-mono mb-1">#{item.barcode}</p>
+                        
+                        <div className="flex flex-col items-start gap-1">
+                          <div className="flex items-center gap-2 text-xs text-slate-500">
+                            Rs {roundAmt(item.price)} / {unit === 'pcs' ? 'each' : unit}
+                            <button onClick={() => openEditModal(item)} className="text-blue-600 bg-blue-50 hover:bg-blue-600 hover:text-white transition-colors text-[10px] font-bold px-2 py-0.5 rounded" title="Edit Quantity, Price & Discount">✏️ Edit</button>
+                          </div>
+                          {(item.basePrice || item.price) > item.price && (
+                            <span className="text-[9px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold">
+                              Discounted from Rs {roundAmt(item.basePrice || item.price)}
+                            </span>
+                          )}
                         </div>
-                        {(item.basePrice || item.price) > item.price && (
-                          <span className="text-[9px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold">
-                            Discounted from Rs {roundAmt(item.basePrice || item.price)}
-                          </span>
-                        )}
                       </div>
-                    </div>
 
-                    <div className="flex w-full xl:w-auto justify-between xl:flex-col items-center xl:items-end gap-2 xl:gap-0 mt-2 xl:mt-0">
-                      <div className="flex items-center gap-3">
-                        <button onClick={() => updateQuantity(item.id, -1)} className="w-7 h-7 rounded-full bg-white border shadow-sm flex items-center justify-center hover:bg-slate-100 text-slate-600 font-bold">-</button>
-                        <span className="font-semibold w-4 text-center text-sm">{item.quantity}</span>
-                        <button onClick={() => updateQuantity(item.id, 1)} className="w-7 h-7 rounded-full bg-white border shadow-sm flex items-center justify-center hover:bg-slate-100 text-slate-600 font-bold">+</button>
-                      </div>
-                      <div className="flex items-center gap-3 xl:mt-2">
-                        <p className="font-bold text-slate-900">Rs {roundAmt(item.price * item.quantity)}</p>
-                        <button onClick={() => removeFromInvoice(item.id)} className="text-red-400 hover:text-red-600 text-xs font-bold bg-white px-2 py-1 rounded border shadow-sm">✕</button>
+                      <div className="flex w-full xl:w-auto justify-between xl:flex-col items-center xl:items-end gap-2 xl:gap-0 mt-2 xl:mt-0">
+                        <div className="flex items-center gap-1.5">
+                          <button onClick={() => updateQuantity(item.id, -1)} className="w-7 h-7 rounded-full bg-white border shadow-sm flex items-center justify-center hover:bg-slate-100 text-slate-600 font-bold">-</button>
+                          <QuantityInput
+                            value={item.quantity}
+                            onCommit={(val, enforce) => setCartItemExactQuantity(activeCart.id, item.id, val, enforce)}
+                          />
+                          {unit !== 'pcs' && (
+                            <span className="text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded">
+                              /{unit}
+                            </span>
+                          )}
+                          <button onClick={() => updateQuantity(item.id, 1)} className="w-7 h-7 rounded-full bg-white border shadow-sm flex items-center justify-center hover:bg-slate-100 text-slate-600 font-bold">+</button>
+                        </div>
+                        <div className="flex items-center gap-3 xl:mt-2">
+                          <p className="font-bold text-slate-900">Rs {roundAmt(item.price * item.quantity)}</p>
+                          <button onClick={() => removeFromInvoice(item.id)} className="text-red-400 hover:text-red-600 text-xs font-bold bg-white px-2 py-1 rounded border shadow-sm">✕</button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           )}
