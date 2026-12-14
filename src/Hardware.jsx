@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { printReceipt, getReceiptFooterLines } from './utils/printer';
+import { buildUpiUri, generateQrDataUrl } from './utils/upiQr';
 
 export default function Hardware({
   storeDetails,
@@ -141,6 +142,7 @@ export default function Hardware({
           grandTotal: 63,
           savedAmount: 27,
           paymentMode: 'Cash',
+          upiId: receiptConfig?.showUpiQr ? receiptConfig?.upiId?.trim() : '',
         },
       });
     } catch (error) {
@@ -246,6 +248,21 @@ export default function Hardware({
       )}
     </div>
   );
+
+  const previewUpiQrUrl =
+    receiptConfig?.showUpiQr && receiptConfig?.upiId?.trim()
+      ? generateQrDataUrl(
+          buildUpiUri({
+            upiId: receiptConfig.upiId,
+            payeeName:
+              receiptConfig?.headerText ||
+              storeDetails?.name ||
+              'CHITRANJAN CLOTH STORE',
+            amount: 63,
+          }),
+          printerSize === '58mm' ? 120 : 145
+        )
+      : '';
 
   return (
     <div className="p-4 md:p-6 h-full flex flex-col gap-6 overflow-y-auto bg-slate-50 font-sans relative">
@@ -626,6 +643,65 @@ export default function Hardware({
                           label="Payment Mode"
                           settingKey="showPaymentMode"
                         />
+
+                        {/* UPI ID & Payment QR Section */}
+                        <div className="py-3 border-b border-white/5">
+                          <div className="flex justify-between items-center">
+                            <div>
+                              <span className="text-slate-200 text-sm font-medium block">
+                                📲 UPI ID (Payment QR Code)
+                              </span>
+                              <span className="text-[11px] text-slate-400">
+                                Show scannable UPI QR above footer
+                              </span>
+                            </div>
+                            <div
+                              onClick={() =>
+                                setReceiptConfig({
+                                  ...receiptConfig,
+                                  showUpiQr: !receiptConfig?.showUpiQr,
+                                })
+                              }
+                              className={`w-11 h-6 flex items-center rounded-full p-1 cursor-pointer transition-colors ${
+                                receiptConfig?.showUpiQr
+                                  ? 'bg-emerald-500'
+                                  : 'bg-slate-600'
+                              }`}
+                            >
+                              <div
+                                className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform ${
+                                  receiptConfig?.showUpiQr ? 'translate-x-5' : ''
+                                }`}
+                              ></div>
+                            </div>
+                          </div>
+
+                          {receiptConfig?.showUpiQr && (
+                            <div className="mt-3 space-y-1.5">
+                              <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                                Enter UPI ID
+                              </label>
+                              <input
+                                type="text"
+                                value={receiptConfig?.upiId || ''}
+                                onChange={(e) =>
+                                  setReceiptConfig({
+                                    ...receiptConfig,
+                                    upiId: e.target.value,
+                                  })
+                                }
+                                placeholder="e.g. yourname@okicici or 7566229521@ybl"
+                                className="w-full bg-[#111] border border-white/20 rounded-lg px-3 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-emerald-500"
+                              />
+                              {!receiptConfig?.upiId?.trim() && (
+                                <p className="text-[11px] text-amber-400">
+                                  Enter your UPI ID above to generate the payment QR code on receipts.
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
                         <SettingToggle
                           label="Total items"
                           settingKey="showTotalItems"
@@ -886,6 +962,40 @@ export default function Hardware({
                   >
                     <div className="mb-0.5">Payment Mode</div>
                     <div>Cash : Rs 63</div>
+                  </div>
+                  <div className="border-b border-dashed border-black mt-2 mb-3"></div>
+                </>
+              )}
+
+              {previewUpiQrUrl && (
+                <>
+                  <div className="flex flex-col items-center text-center my-2">
+                    <div
+                      className="font-bold text-black uppercase tracking-wider mb-1"
+                      style={{
+                        fontSize: printerSize === '58mm' ? '9px' : '11px',
+                      }}
+                    >
+                      Scan &amp; Pay via UPI
+                    </div>
+                    <img
+                      src={previewUpiQrUrl}
+                      alt="UPI Payment QR"
+                      className="bg-white p-1 border border-slate-300"
+                      style={{
+                        width: printerSize === '58mm' ? '110px' : '130px',
+                        height: printerSize === '58mm' ? '110px' : '130px',
+                        imageRendering: 'pixelated',
+                      }}
+                    />
+                    <div
+                      className="font-semibold text-slate-800 mt-1 break-all"
+                      style={{
+                        fontSize: printerSize === '58mm' ? '9px' : '10px',
+                      }}
+                    >
+                      UPI ID: {receiptConfig.upiId.trim()}
+                    </div>
                   </div>
                   <div className="border-b border-dashed border-black mt-2 mb-3"></div>
                 </>

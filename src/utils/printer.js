@@ -1,3 +1,5 @@
+import { buildUpiUri, generateQrDataUrl } from './upiQr';
+
 const roundAmt = (val) => Math.round(Number(val) || 0) || 0;
 
 /**
@@ -93,22 +95,22 @@ const wrapCanvasText = (ctx, text, maxWidth) => {
 };
 
 /**
- * Generates an ESC/POS GS v 0 bitmap buffer for the store logo (used in Text / Bytes mode)
+ * Generates an ESC/POS GS v 0 bitmap buffer for logos or QR codes (used in Text / Bytes mode)
  */
-const generateEscPosLogo = async (logoUrl) => {
-  const img = await loadImage(logoUrl);
+const generateEscPosBitmap = async (imageUrl, targetWidth = 200, crisp = false) => {
+  const img = await loadImage(imageUrl);
   if (!img) return new Uint8Array(0);
 
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
 
-  const targetWidth = 200;
   const scale = targetWidth / img.width;
   const targetHeight = Math.floor(img.height * scale);
 
   canvas.width = targetWidth;
   canvas.height = targetHeight;
 
+  ctx.imageSmoothingEnabled = !crisp;
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, targetWidth, targetHeight);
   ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
@@ -208,7 +210,28 @@ const buildRasterReceiptPackets = async ({
   const fontFamily = '"Roboto", "Inter", Arial, Helvetica, sans-serif';
   const logoImg = await loadImage(receiptConfig?.logoUrl);
 
-  const tempHeight = 2200 + (invoiceData?.items?.length || 1) * 90;
+  const activeUpiId = (
+    invoiceData?.upiId ||
+    (receiptConfig?.showUpiQr ? receiptConfig?.upiId : '') ||
+    ''
+  ).trim();
+
+  let upiQrImg = null;
+  if (activeUpiId && !invoiceData?.isReturn) {
+    const upiUri = buildUpiUri({
+      upiId: activeUpiId,
+      payeeName:
+        receiptConfig?.headerText ||
+        storeDetails?.name ||
+        'CHITRANJAN CLOTH STORE',
+      amount: roundAmt(invoiceData.grandTotal),
+    });
+    const qrTargetPx = is80mm ? 210 : 155;
+    const qrDataUrl = generateQrDataUrl(upiUri, qrTargetPx);
+    upiQrImg = await loadImage(qrDataUrl);
+  }
+
+  const tempHeight = 2450 + (invoiceData?.items?.length || 1) * 90;
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = tempHeight;
@@ -554,6 +577,23 @@ const buildRasterReceiptPackets = async ({
     drawDashedDivider(6, 12);
   }
 
+  // 13B. Scannable UPI Payment QR Code (Directly below Payment Mode & above Footer)
+  if (upiQrImg) {
+    drawCenteredLines('SCAN & PAY VIA UPI', 12, '700', 6);
+
+    const qrDrawSize = upiQrImg.width;
+    const qrX = Math.round((width - qrDrawSize) / 2);
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(upiQrImg, qrX, y, qrDrawSize, qrDrawSize);
+    ctx.restore();
+
+    y += qrDrawSize + Math.round(8 * baseScale);
+    drawCenteredLines(`UPI ID: ${activeUpiId}`, 11.5, '600', 4);
+    drawDashedDivider(6, 12);
+  }
+
   // 14. Footer Text (Customer Name in Bold)
   const activeCustomerName =
     receiptConfig?.showCustomerDetails && invoiceData?.customer?.name
@@ -726,7 +766,7 @@ const buildEscPosTextPackets = async ({
   if (receiptConfig?.logoUrl) {
     pushCmd(CMD_ALIGN_CENTER);
     try {
-      const imagePayload = await generateEscPosLogo(receiptConfig.logoUrl);
+      const imagePayload = await generateEscPosBitmap(receiptConfig.logoUrl, 200, false);
       if (imagePayload.length > 0) {
         pushCmd(imagePayload);
         pushText('\n');
@@ -848,6 +888,41 @@ const buildEscPosTextPackets = async ({
     }
   }
   pushText(footerPrefix);
+
+  // Scannable UPI Payment QR Code (Directly below Payment Mode & above Footer)
+  const activeUpiId = (
+    invoiceData?.upiId ||
+    (receiptConfig?.showUpiQr ? receiptConfig?.upiId : '') ||
+    ''
+  ).trim();
+
+  if (activeUpiId && !invoiceData?.isReturn) {
+    try {
+      const upiUri = buildUpiUri({
+        upiId: activeUpiId,
+        payeeName:
+          receiptConfig?.headerText ||
+          storeDetails?.name ||
+          'CHITRANJAN CLOTH STORE',
+        amount: grandTotalNum,
+      });
+      const qrDataUrl = generateQrDataUrl(upiUri, printerSize === '80mm' ? 216 : 168);
+      const qrPayload = await generateEscPosBitmap(
+        qrDataUrl,
+        printerSize === '80mm' ? 216 : 168,
+        true
+      );
+      if (qrPayload.length > 0) {
+        pushCmd(CMD_ALIGN_CENTER);
+        pushCmd(CMD_BOLD_ON);
+        pushText('SCAN & PAY VIA UPI\n');
+        pushCmd(CMD_BOLD_OFF);
+        pushCmd(qrPayload);
+        pushText(`\nUPI ID: ${activeUpiId}\n`);
+        pushText(dashedDivider);
+      }
+    } catch (err) {}
+  }
 
   // Footer lines with native ESC/POS bold on customer name
   const activeCustomerName =

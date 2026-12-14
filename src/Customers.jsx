@@ -1,5 +1,21 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import html2canvas from 'html2canvas';
+
+const WA_SERVER_URL = (
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_WHATSAPP_SERVER_URL) ||
+  'https://pos-whatsupp-web-server.onrender.com'
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+const WA_API_KEY =
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_WHATSAPP_API_KEY) ||
+  'ccs-pos-wa-secret-2026';
+
+const waHeaders = {
+  'Content-Type': 'application/json',
+  'x-api-key': WA_API_KEY,
+};
 
 const roundAmt = (val) => Math.round(Number(val) || 0) || 0;
 
@@ -47,7 +63,31 @@ const getTotalEffectiveRefund = (bill) => {
   return rawReturnedSubtotal * (1 - discountPct / 100);
 };
 
+const getValidWhatsAppPhone = (rawPhone) => {
+  if (!rawPhone || rawPhone === 'N/A') return null;
+  const digits = String(rawPhone).replace(/\D/g, '');
+  if (digits.length === 10) return '91' + digits;
+  if (digits.length >= 11 && digits.length <= 15) return digits;
+  return null;
+};
+
+const buildPersonalizedMessage = (template, customer, shopName) => {
+  const dueStr = `₹${(Number(customer?.creditDue) || 0).toFixed(2)}`;
+  const rawText = template.trim();
+
+  if (!rawText) {
+    return `Hello ${customer.name},\n\nThis is a gentle reminder from ${shopName}. You currently have an outstanding credit balance of ${dueStr}.\n\nPlease arrange a payment at your earliest convenience. Thank you!`;
+  }
+
+  return rawText
+    .replace(/\{name\}/gi, customer?.name || 'Customer')
+    .replace(/\{due\}/gi, dueStr)
+    .replace(/\{village\}/gi, customer?.village || '');
+};
+
 export default function Customers({ currentUser, customers, setCustomers, billHistory, storeDetails, isSidebarHidden, showSidebar }) {
+  const isAdmin = currentUser?.role === 'admin';
+
   const [search, setSearch] = useState('');
   const [selectedCustomer, setSelectedCustomer] = useState(null);
   const [paymentAmount, setPaymentAmount] = useState('');
@@ -87,12 +127,144 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
   // FULL EDIT PROFILE STATE
   const [editingCustomerObj, setEditingCustomerObj] = useState(null);
 
-  // FULL PAGE VIEW & BROADCAST STATES
+  // FULL PAGE VIEW & 1-CLICK BROADCAST STATES
   const [isFullPageView, setIsFullPageView] = useState(false);
-  const [broadcastText, setBroadcastText] = useState('Hello! New festive arrivals are now available at Chitranjan Cloth Store. Visit us soon! ✨');
+  const [broadcastText, setBroadcastText] = useState('Hello {name}! New festive arrivals are now available at Chitranjan Cloth Store. Visit us soon! ✨');
+  const [selectedBroadcastIds, setSelectedBroadcastIds] = useState([]);
+  const [bulkQueueState, setBulkQueueState] = useState(null);
+
+  // SHOP WHATSAPP CONNECTION STATES (Locked Backend URL)
+  const [showWaConnectModal, setShowWaConnectModal] = useState(false);
+  const [waActionLoading, setWaActionLoading] = useState(false);
+  const [sendingSingleId, setSendingSingleId] = useState(null);
+  const [waToast, setWaToast] = useState(null);
+  const [waStatus, setWaStatus] = useState({
+    status: 'checking', // 'checking' | 'initializing' | 'waking' | 'qr' | 'connected' | 'disconnected' | 'offline'
+    qrCode: null,
+    phone: null,
+    name: null,
+    error: null,
+  });
 
   const detailsRef = useRef(null);
   const listRef = useRef(null);
+  const broadcastInputRef = useRef(null);
+
+  // Clean up any legacy server URL stored in browser localStorage
+  useEffect(() => {
+    try {
+      localStorage.removeItem('pos_wa_server_url');
+    } catch {}
+  }, []);
+
+  const showToast = useCallback((type, text) => {
+    setWaToast({ type, text });
+    setTimeout(() => {
+      setWaToast((prev) => (prev?.text === text ? null : prev));
+    }, 4000);
+  }, []);
+
+  // Poll Shop WhatsApp Connection Status from Node Server
+  const fetchWhatsAppStatus = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setWaStatus((prev) => ({
+        ...prev,
+        status: 'offline',
+        qrCode: null,
+        error: 'No internet connection on this PC',
+      }));
+      return;
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 25000);
+
+      const res = await fetch(`${WA_SERVER_URL}/api/whatsapp/status`, {
+        headers: { 'x-api-key': WA_API_KEY },
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (!res.ok) throw new Error(`Server returned ${res.status}`);
+      const data = await res.json();
+
+      setWaStatus({
+        status: data.status || 'disconnected',
+        qrCode: data.qrCode || null,
+        phone: data.phone || null,
+        name: data.name || null,
+        error: data.error || null,
+      });
+    } catch (err) {
+      const isCloudHost = WA_SERVER_URL.startsWith('https://');
+      setWaStatus((prev) => ({
+        ...prev,
+        status: isCloudHost ? 'waking' : 'offline',
+        qrCode: null,
+        error: isCloudHost
+          ? 'Waking up server (takes ~20–40 seconds on first visit)...'
+          : 'Unable to reach WhatsApp service',
+      }));
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchWhatsAppStatus();
+    const pollIntervalMs =
+      waStatus.status === 'qr' ||
+      waStatus.status === 'initializing' ||
+      waStatus.status === 'checking' ||
+      waStatus.status === 'waking'
+        ? 3000
+        : 15000;
+
+    const interval = setInterval(() => fetchWhatsAppStatus(), pollIntervalMs);
+    return () => clearInterval(interval);
+  }, [fetchWhatsAppStatus, waStatus.status]);
+
+  const handleConnectWhatsApp = async () => {
+    if (!isAdmin) return;
+    setWaActionLoading(true);
+    try {
+      const res = await fetch(`${WA_SERVER_URL}/api/whatsapp/connect`, {
+        method: 'POST',
+        headers: waHeaders,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await fetchWhatsAppStatus();
+    } catch (err) {
+      showToast('error', 'Could not reach WhatsApp service. Try again shortly.');
+    } finally {
+      setWaActionLoading(false);
+    }
+  };
+
+  const handleDisconnectWhatsApp = async () => {
+    if (!isAdmin) return;
+    if (!window.confirm('Disconnect the currently linked shop WhatsApp number?')) return;
+    setWaActionLoading(true);
+    try {
+      const res = await fetch(`${WA_SERVER_URL}/api/whatsapp/disconnect`, {
+        method: 'POST',
+        headers: waHeaders,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setWaStatus({
+        status: 'initializing',
+        qrCode: null,
+        phone: null,
+        name: null,
+        error: null,
+      });
+      showToast('success', 'Shop WhatsApp disconnected. Generating fresh QR code...');
+      setTimeout(() => fetchWhatsAppStatus(), 1500);
+    } catch (err) {
+      showToast('error', 'Failed to disconnect WhatsApp session.');
+    } finally {
+      setWaActionLoading(false);
+    }
+  };
 
   const cashierBilledPhones = new Set();
   const cashierBilledNames = new Set();
@@ -177,6 +349,9 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
     return true;
   });
 
+  const reachableFilteredCustomers = filteredCustomers.filter((c) => Boolean(getValidWhatsAppPhone(c.phone)));
+  const reachableAllCustomers = accessibleCustomers.filter((c) => Boolean(getValidWhatsAppPhone(c.phone)));
+
   const totalFilteredCredit = filteredCustomers.reduce((sum, customer) => {
     return sum + (customer.creditDue > 0 ? customer.creditDue : 0);
   }, 0);
@@ -189,6 +364,80 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
   const customerManualCredits = selectedCustomer?.creditHistory || [];
   const customerPayments = selectedCustomer?.paymentHistory || [];
   const totalCustomerCreditEntries = customerCreditBills.length + customerManualCredits.length;
+
+  // Automatic Background Queue Runner for Connected Node Server
+  useEffect(() => {
+    if (!bulkQueueState || !bulkQueueState.isAutoRunning) return;
+
+    const nextPendingIdx = bulkQueueState.items.findIndex((item) => item.status === 'pending');
+    if (nextPendingIdx === -1) {
+      setBulkQueueState((prev) => (prev ? { ...prev, isAutoRunning: false } : prev));
+      return;
+    }
+
+    let cancelled = false;
+    const targetItem = bulkQueueState.items[nextPendingIdx];
+
+    const dispatchToNodeServer = async () => {
+      try {
+        const res = await fetch(`${WA_SERVER_URL}/api/whatsapp/send`, {
+          method: 'POST',
+          headers: waHeaders,
+          body: JSON.stringify({
+            phone: targetItem.phone,
+            name: targetItem.name,
+            village: targetItem.village,
+            creditDue: targetItem.creditDue,
+            message: targetItem.message,
+            shopName: storeDetails?.name || 'Chitranjan Cloth Store',
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+
+        const newStatus = res.ok ? 'sent' : 'failed';
+        const errorMsg = res.ok ? '' : data?.error || `HTTP ${res.status}`;
+
+        setBulkQueueState((prev) => {
+          if (!prev) return prev;
+          const updatedItems = prev.items.map((item, idx) =>
+            idx === nextPendingIdx ? { ...item, status: newStatus, errorMsg } : item
+          );
+          const upcomingIdx = updatedItems.findIndex((item) => item.status === 'pending');
+          return {
+            ...prev,
+            items: updatedItems,
+            currentIndex: upcomingIdx === -1 ? nextPendingIdx : upcomingIdx,
+            isAutoRunning: upcomingIdx !== -1,
+          };
+        });
+      } catch (err) {
+        if (cancelled) return;
+        setBulkQueueState((prev) => {
+          if (!prev) return prev;
+          const updatedItems = prev.items.map((item, idx) =>
+            idx === nextPendingIdx
+              ? { ...item, status: 'failed', errorMsg: 'Connection interrupted' }
+              : item
+          );
+          const upcomingIdx = updatedItems.findIndex((item) => item.status === 'pending');
+          return {
+            ...prev,
+            items: updatedItems,
+            currentIndex: upcomingIdx === -1 ? nextPendingIdx : upcomingIdx,
+            isAutoRunning: upcomingIdx !== -1,
+          };
+        });
+      }
+    };
+
+    const timer = setTimeout(dispatchToNodeServer, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [bulkQueueState, storeDetails?.name]);
 
   const handleSelectCustomer = (customer) => {
     setSelectedCustomer(customer);
@@ -251,6 +500,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
 
     const updatedCustomers = customers.filter(c => c.id !== selectedCustomer.id);
     setCustomers(updatedCustomers);
+    setSelectedBroadcastIds((prev) => prev.filter((id) => id !== selectedCustomer.id));
     setShowCustomerCreditModal(false);
     setSelectedCustomer(null); 
 
@@ -439,20 +689,151 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
     setEditingCredit(null);
   };
 
-  const handleSendWhatsApp = (customer) => {
+  // Send Single Customer WhatsApp (via Connected Shop WhatsApp Server, or prompt Admin to link)
+  const handleSendWhatsApp = async (customer, customTemplate = null) => {
     const target = customer || selectedCustomer;
-    if (!target || !target.phone || target.phone === 'N/A') {
+    const phone = getValidWhatsAppPhone(target?.phone);
+    if (!target || !phone) {
       return alert("No valid phone number saved for this customer.");
     }
-    
-    let phone = target.phone.replace(/\D/g, '');
-    if (phone.length === 10) phone = '91' + phone;
 
     const shopName = storeDetails?.name || "Chitranjan Cloth Store";
-    const message = broadcastText.trim() || `Hello ${target.name},\n\nThis is a gentle reminder from ${shopName}. You currently have an outstanding credit balance of ₹${target.creditDue.toFixed(2)}.\n\nPlease arrange a payment at your earliest convenience. Thank you!`;
-    
-    const whatsappUrl = `https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(message)}`;
-    window.open(whatsappUrl, '_blank');
+    const templateToUse =
+      customTemplate !== null
+        ? customTemplate
+        : isFullPageView
+        ? broadcastText
+        : `Hello {name},\n\nThis is a gentle reminder from ${shopName}. You currently have an outstanding credit balance of {due}.\n\nPlease arrange a payment at your earliest convenience. Thank you!`;
+
+    const message = buildPersonalizedMessage(templateToUse, target, shopName);
+
+    if (waStatus.status !== 'connected') {
+      if (isAdmin) {
+        setShowWaConnectModal(true);
+      } else {
+        showToast('error', 'Shop WhatsApp is disconnected. Ask an Admin to connect WhatsApp.');
+      }
+      return;
+    }
+
+    setSendingSingleId(target.id);
+    try {
+      const res = await fetch(`${WA_SERVER_URL}/api/whatsapp/send`, {
+        method: 'POST',
+        headers: waHeaders,
+        body: JSON.stringify({
+          phone,
+          name: target.name,
+          village: target.village || '',
+          creditDue: Number(target.creditDue) || 0,
+          message,
+          shopName,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || `Server error (${res.status})`);
+      }
+      showToast('success', `✅ WhatsApp message sent to ${target.name}!`);
+    } catch (err) {
+      showToast('error', `❌ Failed to send to ${target.name}: ${err.message}`);
+    } finally {
+      setSendingSingleId(null);
+    }
+  };
+
+  // Multi-Select & 1-Click Bulk Broadcast Handlers
+  const toggleBroadcastSelect = (customer) => {
+    const phone = getValidWhatsAppPhone(customer?.phone);
+    if (!phone) return;
+    setSelectedBroadcastIds((prev) =>
+      prev.includes(customer.id) ? prev.filter((id) => id !== customer.id) : [...prev, customer.id]
+    );
+  };
+
+  const handleSelectAllFilteredBroadcast = () => {
+    const filteredIds = reachableFilteredCustomers.map((c) => c.id);
+    const allSelected =
+      filteredIds.length > 0 && filteredIds.every((id) => selectedBroadcastIds.includes(id));
+
+    if (allSelected) {
+      setSelectedBroadcastIds((prev) => prev.filter((id) => !filteredIds.includes(id)));
+    } else {
+      setSelectedBroadcastIds((prev) => Array.from(new Set([...prev, ...filteredIds])));
+    }
+  };
+
+  const insertBroadcastTag = (tag) => {
+    setBroadcastText((prev) => {
+      const separator = prev.endsWith(' ') || prev.length === 0 ? '' : ' ';
+      return `${prev}${separator}${tag}`;
+    });
+    broadcastInputRef.current?.focus();
+  };
+
+  const launchBulkWhatsApp = (targetCustomers, label) => {
+    if (waStatus.status !== 'connected') {
+      if (isAdmin) {
+        setShowWaConnectModal(true);
+      } else {
+        showToast('error', 'Shop WhatsApp is disconnected. Ask an Admin to connect WhatsApp.');
+      }
+      return;
+    }
+
+    const shopName = storeDetails?.name || "Chitranjan Cloth Store";
+    const validQueue = targetCustomers
+      .map((cust) => {
+        const phone = getValidWhatsAppPhone(cust.phone);
+        if (!phone) return null;
+        return {
+          id: cust.id,
+          name: cust.name,
+          rawPhone: cust.phone,
+          phone,
+          village: cust.village || '',
+          creditDue: Number(cust.creditDue) || 0,
+          message: buildPersonalizedMessage(broadcastText, cust, shopName),
+          status: 'pending',
+          errorMsg: '',
+        };
+      })
+      .filter(Boolean);
+
+    if (validQueue.length === 0) {
+      return alert("None of the chosen customers have a valid 10-digit phone number.");
+    }
+
+    setBulkQueueState({
+      label,
+      items: validQueue,
+      currentIndex: 0,
+      isAutoRunning: true,
+    });
+  };
+
+  const handleSendToSelected = () => {
+    const chosen = accessibleCustomers.filter((c) => selectedBroadcastIds.includes(c.id));
+    launchBulkWhatsApp(chosen, `Selected Customers (${chosen.length})`);
+  };
+
+  const handleSendToAllCustomers = () => {
+    launchBulkWhatsApp(accessibleCustomers, `All Customers (${reachableAllCustomers.length})`);
+  };
+
+  const handleRetryQueueItem = (targetIdx) => {
+    setBulkQueueState((prev) => {
+      if (!prev) return prev;
+      const updatedItems = prev.items.map((entry, idx) =>
+        idx === targetIdx ? { ...entry, status: 'pending', errorMsg: '' } : entry
+      );
+      return {
+        ...prev,
+        items: updatedItems,
+        currentIndex: targetIdx,
+        isAutoRunning: true,
+      };
+    });
   };
 
   const handleShareReceipt = async () => {
@@ -493,6 +874,204 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
     });
   };
 
+  // Reusable Shop WhatsApp Connection Card (used in Broadcast View & Admin Modal)
+  const renderShopWhatsAppConnectionCard = (isModal = false) => {
+    const isConnected = waStatus.status === 'connected';
+    const isQrReady = waStatus.status === 'qr' && Boolean(waStatus.qrCode);
+    const isOffline = waStatus.status === 'offline';
+    const isWaking = waStatus.status === 'waking';
+    const isDisconnected = waStatus.status === 'disconnected';
+
+    return (
+      <div
+        className={`rounded-2xl border p-4 md:p-5 shadow-xs transition-all ${
+          isConnected
+            ? 'bg-emerald-50/70 border-emerald-200'
+            : 'bg-white border-slate-200'
+        }`}
+      >
+        <div className="flex flex-wrap justify-between items-center gap-3 pb-3 border-b border-slate-200/80">
+          <div className="flex items-center gap-2.5">
+            <span className="text-xl">📱</span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-bold text-slate-800 text-base">Shop WhatsApp Connection</h3>
+                <span
+                  className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                    isConnected
+                      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                      : isQrReady
+                      ? 'bg-amber-100 text-amber-800 border-amber-300'
+                      : isOffline || isDisconnected
+                      ? 'bg-red-100 text-red-700 border-red-300'
+                      : 'bg-blue-100 text-blue-700 border-blue-300'
+                  }`}
+                >
+                  {isConnected
+                    ? '🟢 Connected'
+                    : isQrReady
+                    ? '🟡 Scan QR Code'
+                    : isOffline
+                    ? '🔴 Service Unreachable'
+                    : isDisconnected
+                    ? '🟠 Disconnected'
+                    : isWaking
+                    ? '⏳ Waking Service...'
+                    : '⏳ Generating QR...'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Link your shop&apos;s WhatsApp number once to send reminders and bulk broadcasts directly from the POS.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => fetchWhatsAppStatus()}
+              className="text-xs font-bold bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 px-3 py-1.5 rounded-lg transition-colors"
+              title="Refresh connection status"
+            >
+              🔄 Refresh
+            </button>
+            {isModal && (
+              <button
+                type="button"
+                onClick={() => setShowWaConnectModal(false)}
+                className="w-8 h-8 flex items-center justify-center bg-slate-100 hover:bg-red-500 hover:text-white rounded-full text-slate-600 font-bold transition-colors"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Body based on Connection State */}
+        {isConnected ? (
+          <div className="mt-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white p-4 rounded-xl border border-emerald-200">
+            <div className="flex items-center gap-3.5">
+              <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center text-2xl font-bold shrink-0">
+                ✓
+              </div>
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">
+                  Active Shop WhatsApp Account
+                </p>
+                <h4 className="text-lg font-bold text-slate-800">
+                  {waStatus.name || storeDetails?.name || 'Shop WhatsApp'}
+                </h4>
+                <p className="text-sm font-mono text-slate-600">{waStatus.phone}</p>
+              </div>
+            </div>
+
+            {isAdmin && (
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+                <button
+                  type="button"
+                  onClick={handleDisconnectWhatsApp}
+                  disabled={waActionLoading}
+                  className="px-4 py-2 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 font-bold text-xs rounded-xl transition-colors disabled:opacity-50"
+                >
+                  {waActionLoading ? 'Disconnecting...' : '🔌 Disconnect / Switch Number'}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="mt-4 grid grid-cols-1 md:grid-cols-12 gap-4 items-center">
+            {/* QR Code Box (Admin Only) */}
+            <div className="md:col-span-5 flex flex-col items-center justify-center bg-slate-50 border border-slate-200 rounded-xl p-4 min-h-[220px]">
+              {!isAdmin ? (
+                <div className="text-center space-y-2 p-2">
+                  <span className="text-3xl block">🔒</span>
+                  <p className="text-xs font-bold text-slate-700">Admin Access Required</p>
+                  <p className="text-[11px] text-slate-500 max-w-[210px] mx-auto">
+                    Ask an Admin to link the shop&apos;s WhatsApp number before sending messages.
+                  </p>
+                </div>
+              ) : isQrReady ? (
+                <>
+                  <img
+                    src={waStatus.qrCode}
+                    alt="Scan WhatsApp QR Code"
+                    className="w-48 h-48 rounded-lg border border-slate-200 bg-white p-1.5 shadow-xs"
+                  />
+                  <span className="text-[11px] font-semibold text-slate-500 mt-2">
+                    Auto-refreshing QR code...
+                  </span>
+                </>
+              ) : isOffline ? (
+                <div className="text-center space-y-2 p-2">
+                  <span className="text-3xl block">⚠️</span>
+                  <p className="text-xs font-bold text-red-600">WhatsApp Service Unreachable</p>
+                  <p className="text-[11px] text-slate-500">
+                    {waStatus.error || 'Ensure the WhatsApp bridge service is online and reachable.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => fetchWhatsAppStatus()}
+                    className="bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold px-3.5 py-1.5 rounded-lg transition-colors"
+                  >
+                    Retry Connection
+                  </button>
+                </div>
+              ) : isDisconnected ? (
+                <div className="text-center space-y-2.5 p-2">
+                  <span className="text-3xl block">🔌</span>
+                  <p className="text-xs font-bold text-slate-800">WhatsApp Session Disconnected</p>
+                  {waStatus.error && (
+                    <p className="text-[11px] text-red-600 bg-red-50 border border-red-200 rounded-lg p-2 max-w-[230px] mx-auto break-words">
+                      {waStatus.error}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleConnectWhatsApp}
+                    disabled={waActionLoading}
+                    className="bg-[#25D366] hover:bg-[#1ebe5d] disabled:opacity-50 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-xs transition-colors"
+                  >
+                    {waActionLoading ? 'Starting...' : '▶️ Generate QR Code'}
+                  </button>
+                </div>
+              ) : (
+                <div className="text-center space-y-2.5 p-2">
+                  <div className="w-8 h-8 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
+                  <p className="text-xs font-bold text-slate-700">
+                    {isWaking ? 'Waking Up Server...' : 'Generating QR Code...'}
+                  </p>
+                  <p className="text-[11px] text-slate-500 max-w-[210px] mx-auto">
+                    {waStatus.error || 'Connecting to WhatsApp servers (usually takes 2–5 seconds).'}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Instructions */}
+            <div className="md:col-span-7 space-y-2.5 text-sm">
+              <h4 className="font-bold text-slate-800">How to Connect Your Shop Number:</h4>
+              <ol className="list-decimal list-inside space-y-1.5 text-xs text-slate-600">
+                <li>
+                  Open <strong>WhatsApp</strong> on your shop mobile phone.
+                </li>
+                <li>
+                  Tap <strong>Menu (⋮)</strong> on Android or <strong>Settings</strong> on iPhone, then select{' '}
+                  <strong>Linked Devices</strong>.
+                </li>
+                <li>
+                  Tap <strong>Link a Device</strong> and point your phone camera at the QR code on the left.
+                </li>
+              </ol>
+              <div className="p-2.5 bg-blue-50 border border-blue-100 rounded-lg text-[11px] text-blue-800">
+                Once linked, your session stays saved on the server—you can send messages to all customers in 1 click without scanning again.
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="flex flex-col md:flex-row h-full bg-slate-50 font-sans p-4 md:p-6 gap-6 overflow-y-auto md:overflow-hidden relative custom-scrollbar">
       
@@ -505,6 +1084,216 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
           <svg className="w-5 h-5 md:w-6 md:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M4 6h16M4 12h16M4 18h16" /></svg>
         </button>
       )}
+
+      {/* NON-INTRUSIVE TOAST NOTIFICATION */}
+      {waToast && (
+        <div
+          className={`fixed bottom-5 right-5 z-[70] px-4 py-3 rounded-xl shadow-xl border text-xs sm:text-sm font-bold flex items-center gap-2 transition-all ${
+            waToast.type === 'success'
+              ? 'bg-emerald-900 text-white border-emerald-700'
+              : 'bg-red-900 text-white border-red-700'
+          }`}
+        >
+          <span>{waToast.text}</span>
+          <button
+            type="button"
+            onClick={() => setWaToast(null)}
+            className="ml-2 opacity-75 hover:opacity-100"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* SHOP WHATSAPP CONNECTION MODAL (Admin Only) */}
+      {showWaConnectModal && isAdmin && (
+        <div className="fixed inset-0 bg-black/60 z-[60] flex flex-col items-center justify-center p-4 backdrop-blur-sm">
+          <div className="w-full max-w-2xl">
+            {renderShopWhatsAppConnectionCard(true)}
+          </div>
+        </div>
+      )}
+
+      {/* BULK WHATSAPP BROADCAST QUEUE MODAL */}
+      {bulkQueueState && (() => {
+        const sentCount = bulkQueueState.items.filter((i) => i.status === 'sent').length;
+        const failedCount = bulkQueueState.items.filter((i) => i.status === 'failed').length;
+        const pendingCount = bulkQueueState.items.filter((i) => i.status === 'pending').length;
+        const totalCount = bulkQueueState.items.length;
+        const activeItem = bulkQueueState.items[bulkQueueState.currentIndex] || bulkQueueState.items[0];
+        const progressPct = totalCount > 0 ? Math.round(((sentCount + failedCount) / totalCount) * 100) : 0;
+
+        return (
+          <div className="fixed inset-0 bg-black/65 z-[60] flex flex-col items-center justify-center p-4 backdrop-blur-sm">
+            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl relative max-h-[90vh] flex flex-col overflow-hidden border border-slate-200">
+              {/* Header */}
+              <div className="p-5 border-b border-slate-200 bg-emerald-50 flex justify-between items-start gap-3 shrink-0">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-xl font-bold text-slate-800">
+                      📢 Sending via Shop WhatsApp
+                    </h2>
+                    <span className="text-xs font-bold bg-emerald-600 text-white px-2.5 py-0.5 rounded-full">
+                      {bulkQueueState.label}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Sent: <strong className="text-emerald-700">{sentCount}</strong> • Remaining: <strong className="text-slate-800">{pendingCount}</strong>
+                    {failedCount > 0 ? <> • Failed: <strong className="text-red-600">{failedCount}</strong></> : null}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBulkQueueState(null)}
+                  className="w-8 h-8 flex items-center justify-center bg-white hover:bg-red-500 hover:text-white border border-slate-200 rounded-full text-slate-600 font-bold transition-colors shrink-0"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {/* Progress Bar */}
+              <div className="w-full bg-slate-200 h-2 shrink-0">
+                <div
+                  className="bg-[#25D366] h-2 transition-all duration-300"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+
+              {/* Active Customer Preview & Live Controls */}
+              <div className="p-4 bg-slate-50 border-b border-slate-200 shrink-0 space-y-3">
+                {pendingCount > 0 && activeItem ? (
+                  <div className="bg-white p-3.5 rounded-xl border border-emerald-200 shadow-xs">
+                    <div className="flex flex-wrap justify-between items-center gap-2 mb-2">
+                      <div>
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
+                          {bulkQueueState.isAutoRunning
+                            ? `⚡ Sending (${bulkQueueState.currentIndex + 1} of ${totalCount})...`
+                            : `Paused at (${bulkQueueState.currentIndex + 1} of ${totalCount})`}
+                        </span>
+                        <h3 className="font-bold text-slate-800 text-base mt-1">
+                          {activeItem.name}{' '}
+                          <span className="text-xs font-mono text-slate-500">({activeItem.rawPhone})</span>
+                        </h3>
+                      </div>
+                    </div>
+                    <p className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-lg border border-slate-100 whitespace-pre-line">
+                      {activeItem.message}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="bg-emerald-50 border border-emerald-200 p-4 rounded-xl text-center">
+                    <p className="font-bold text-emerald-800 text-base">
+                      ✅ Broadcast Complete! ({sentCount} of {totalCount} delivered)
+                    </p>
+                    <p className="text-xs text-emerald-700 mt-1">
+                      All messages were sent directly from {waStatus.phone || 'your shop WhatsApp'}.
+                    </p>
+                  </div>
+                )}
+
+                {/* Pause / Resume Control */}
+                {pendingCount > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-500">
+                      Delivering automatically from {waStatus.phone || 'Shop WhatsApp'}...
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBulkQueueState((prev) =>
+                          prev ? { ...prev, isAutoRunning: !prev.isAutoRunning } : prev
+                        )
+                      }
+                      className={`px-3.5 py-1.5 rounded-lg font-bold border transition-colors ${
+                        bulkQueueState.isAutoRunning
+                          ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                          : 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                      }`}
+                    >
+                      {bulkQueueState.isAutoRunning ? '⏸ Pause Broadcast' : '▶ Resume Broadcast'}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Recipient List */}
+              <div className="p-4 overflow-y-auto space-y-2 flex-1 custom-scrollbar">
+                {bulkQueueState.items.map((item, idx) => {
+                  const isCurrent = idx === bulkQueueState.currentIndex && item.status === 'pending';
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-3 rounded-xl border flex justify-between items-center gap-3 ${
+                        item.status === 'sent'
+                          ? 'bg-emerald-50/60 border-emerald-200'
+                          : item.status === 'failed'
+                          ? 'bg-red-50/70 border-red-200'
+                          : isCurrent
+                          ? 'bg-blue-50/70 border-blue-300'
+                          : 'bg-white border-slate-200'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-mono text-slate-400">#{idx + 1}</span>
+                          <span className="font-bold text-slate-800 text-sm truncate">{item.name}</span>
+                          {item.village && (
+                            <span className="text-[10px] text-slate-500 bg-slate-100 px-2 py-0.5 rounded">
+                              {item.village}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 font-mono mt-0.5">
+                          📞 {item.rawPhone}
+                          {item.errorMsg ? <span className="text-red-600 ml-2">({item.errorMsg})</span> : null}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                            item.status === 'sent'
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : item.status === 'failed'
+                              ? 'bg-red-100 text-red-700'
+                              : 'bg-amber-100 text-amber-700'
+                          }`}
+                        >
+                          {item.status === 'sent'
+                            ? '✅ Sent'
+                            : item.status === 'failed'
+                            ? '❌ Failed'
+                            : 'Queued'}
+                        </span>
+                        {item.status === 'failed' && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryQueueItem(idx)}
+                            className="bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold px-2.5 py-1 rounded-lg transition-colors"
+                          >
+                            Retry
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Footer */}
+              <div className="p-4 border-t border-slate-200 bg-slate-50 flex justify-end shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setBulkQueueState(null)}
+                  className="bg-slate-800 hover:bg-slate-900 text-white font-bold px-5 py-2 rounded-xl text-xs transition-colors"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {showAddCustomerModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex flex-col items-center justify-center p-4 backdrop-blur-sm">
@@ -838,10 +1627,11 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
               <div className="p-4 border-t border-slate-200 bg-slate-50 flex justify-between items-center gap-3 shrink-0">
                 <button
                   type="button"
+                  disabled={sendingSingleId === selectedCustomer.id}
                   onClick={() => handleSendWhatsApp(selectedCustomer)}
-                  className="bg-[#25D366] hover:bg-[#1ebe5d] text-white font-bold px-4 py-2 rounded-xl text-xs transition-colors shadow-xs"
+                  className="bg-[#25D366] hover:bg-[#1ebe5d] disabled:opacity-50 text-white font-bold px-4 py-2 rounded-xl text-xs transition-colors shadow-xs"
                 >
-                  💬 Send Credit Reminder
+                  {sendingSingleId === selectedCustomer.id ? '⏳ Sending...' : '💬 Send Credit Reminder'}
                 </button>
                 <button
                   type="button"
@@ -1098,13 +1888,13 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
         );
       })()}
 
-      {/* FULL PAGE VIEW MODAL OR CONTAINER */}
+      {/* FULL PAGE VIEW: SHOP WHATSAPP CONNECTION & 1-CLICK BROADCAST */}
       {isFullPageView ? (
         <div className="flex-1 bg-white rounded-2xl shadow-sm border border-slate-200 p-4 md:p-6 flex flex-col h-full overflow-y-auto custom-scrollbar relative">
-          <div className="flex justify-between items-center mb-4 border-b border-slate-100 pb-3">
+          <div className="flex flex-wrap justify-between items-center gap-3 mb-4 border-b border-slate-100 pb-3">
             <div>
-              <h2 className="text-2xl font-bold text-slate-800">👥 All Customers Directory & Messaging</h2>
-              <p className="text-xs text-slate-500">Browse all customer accounts, filter by village/credit, and send broadcast notifications.</p>
+              <h2 className="text-2xl font-bold text-slate-800">📢 Shop WhatsApp &amp; Customer Broadcast</h2>
+              <p className="text-xs text-slate-500">Connect your shop WhatsApp number and send personalized messages to all customers in one click.</p>
             </div>
             <button 
               onClick={() => setIsFullPageView(false)} 
@@ -1114,19 +1904,116 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
             </button>
           </div>
 
-          {/* Broadcast Message Input Section */}
-          <div className="mb-6 p-4 bg-blue-50 border border-blue-200 rounded-xl shadow-sm">
-            <h3 className="font-bold text-blue-900 text-sm mb-2">📢 WhatsApp Notification Broadcast Template</h3>
-            <div className="flex flex-col md:flex-row gap-3">
-              <textarea 
-                value={broadcastText}
-                onChange={(e) => setBroadcastText(e.target.value)}
-                rows="2"
-                className="flex-1 p-3 border border-blue-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm bg-white"
-                placeholder="Type your promotional message or festival greetings here..."
-              />
-              <div className="flex items-center text-xs text-blue-700 font-medium">
-                Tip: Click "💬 Message" on any customer card below to send them this text directly via WhatsApp.
+          {/* 1. Shop WhatsApp Connection Section */}
+          <div className="mb-5">
+            {renderShopWhatsAppConnectionCard(false)}
+          </div>
+
+          {/* 2. Broadcast Message Composer & 1-Click Send Toolbar */}
+          <div className="mb-6 p-4 bg-blue-50 border border-blue-200 rounded-xl shadow-xs space-y-3">
+            <div className="flex flex-wrap justify-between items-center gap-2">
+              <h3 className="font-bold text-blue-900 text-sm">✉️ Broadcast Message Composer</h3>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBroadcastText(
+                      `Hello {name}! New festive arrivals are now available at ${storeDetails?.name || 'Chitranjan Cloth Store'}. Visit us soon! ✨`
+                    )
+                  }
+                  className="text-[11px] font-bold bg-white hover:bg-blue-100 text-blue-800 border border-blue-200 px-2.5 py-1 rounded-lg transition-colors"
+                >
+                  ✨ Festive Offer Preset
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBroadcastText(
+                      `Hello {name}, this is a gentle reminder from ${storeDetails?.name || 'Chitranjan Cloth Store'}. You have an outstanding credit balance of {due}. Please arrange a payment at your earliest convenience. Thank you!`
+                    )
+                  }
+                  className="text-[11px] font-bold bg-white hover:bg-orange-100 text-orange-800 border border-orange-200 px-2.5 py-1 rounded-lg transition-colors"
+                >
+                  💳 Credit Reminder Preset
+                </button>
+              </div>
+            </div>
+
+            <textarea 
+              ref={broadcastInputRef}
+              value={broadcastText}
+              onChange={(e) => setBroadcastText(e.target.value)}
+              rows="2"
+              className="w-full p-3 border border-blue-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm bg-white"
+              placeholder="Type your promotional message or reminder here... Use {name}, {due}, or {village} to personalize."
+            />
+
+            {/* Variable Insertion Chips */}
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-blue-800 font-semibold">Insert tag:</span>
+              {['{name}', '{due}', '{village}'].map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => insertBroadcastTag(tag)}
+                  className="font-mono text-[11px] font-bold bg-white hover:bg-blue-100 text-blue-700 border border-blue-200 px-2 py-0.5 rounded-md transition-colors"
+                >
+                  + {tag}
+                </button>
+              ))}
+            </div>
+
+            {/* Bulk Selection & 1-Click Send Controls */}
+            <div className="pt-2 border-t border-blue-200/80 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSelectAllFilteredBroadcast}
+                  disabled={reachableFilteredCustomers.length === 0}
+                  className="bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-800 border border-slate-300 font-bold text-xs px-3 py-2 rounded-xl transition-colors"
+                >
+                  {reachableFilteredCustomers.length > 0 &&
+                  reachableFilteredCustomers.every((c) => selectedBroadcastIds.includes(c.id))
+                    ? `☑️ Deselect Filtered (${reachableFilteredCustomers.length})`
+                    : `☐ Select All Filtered (${reachableFilteredCustomers.length})`}
+                </button>
+
+                {selectedBroadcastIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedBroadcastIds([])}
+                    className="bg-white hover:bg-red-50 text-red-600 border border-red-200 font-bold text-xs px-3 py-2 rounded-xl transition-colors"
+                  >
+                    ✕ Clear ({selectedBroadcastIds.length})
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedBroadcastIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSendToSelected}
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm px-4 py-2 rounded-xl shadow-xs transition-colors flex items-center gap-1.5"
+                  >
+                    <span>⚡ Send to Selected ({selectedBroadcastIds.length})</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleSendToAllCustomers}
+                  disabled={reachableAllCustomers.length === 0}
+                  className="bg-[#25D366] hover:bg-[#1ebe5d] disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-xs sm:text-sm px-4 py-2 rounded-xl shadow-xs transition-colors flex items-center gap-1.5"
+                >
+                  <span>
+                    {waStatus.status === 'connected'
+                      ? `⚡ 1-Click Send to All Customers (${reachableAllCustomers.length})`
+                      : isAdmin
+                      ? `📱 Connect WhatsApp to Send (${reachableAllCustomers.length})`
+                      : `📱 WhatsApp Disconnected (${reachableAllCustomers.length})`}
+                  </span>
+                </button>
               </div>
             </div>
           </div>
@@ -1147,19 +2034,19 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
             <select 
               value={villageFilter}
               onChange={(e) => setVillageFilter(e.target.value)}
-              className="bg-white border border-slate-200 text-slate-600 font-bold px-4 py-2.5 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500 shadow-sm"
+              className="bg-white border border-slate-200 text-slate-600 font-bold px-4 py-2.5 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500 shadow-xs"
             >
               <option value="all">🌍 All Villages</option>
               {uniqueVillages.map(v => <option key={v} value={v}>{v}</option>)}
             </select>
 
-            {currentUser?.role === 'admin' && (
+            {isAdmin && (
               <button 
                 onClick={() => {
                   setShowCreditOnly(!showCreditOnly);
                   setCreditColorFilter('all'); 
                 }}
-                className={`font-bold px-4 py-2.5 rounded-xl transition-colors shadow-sm whitespace-nowrap text-sm border flex items-center ${showCreditOnly ? 'bg-orange-100 text-orange-700 border-orange-300 hover:bg-orange-200' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
+                className={`font-bold px-4 py-2.5 rounded-xl transition-colors shadow-xs whitespace-nowrap text-sm border flex items-center ${showCreditOnly ? 'bg-orange-100 text-orange-700 border-orange-300 hover:bg-orange-200' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
               >
                 {showCreditOnly ? '👥 View All' : '💳 Credit Only'}
               </button>
@@ -1167,7 +2054,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
 
             <button 
               onClick={() => setShowAddCustomerModal(true)}
-              className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2.5 rounded-xl transition-colors whitespace-nowrap shadow-sm text-sm"
+              className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2.5 rounded-xl transition-colors whitespace-nowrap shadow-xs text-sm"
             >
               + Add Customer
             </button>
@@ -1183,32 +2070,63 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
             </span>
           </div>
 
-          {/* Full Page Customer Cards Grid */}
+          {/* Full Page Customer Cards Grid with Multi-Select Checkboxes */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pb-6">
             {filteredCustomers.length === 0 ? (
               <p className="text-center text-slate-400 col-span-full py-10">No customers found.</p>
             ) : (
               filteredCustomers.map(customer => {
                 const status = getCustomerStatus(customer);
+                const validPhone = getValidWhatsAppPhone(customer.phone);
+                const isChecked = selectedBroadcastIds.includes(customer.id);
+
                 return (
                   <div 
                     key={customer.id} 
-                    className={`p-4 rounded-xl border-l-[6px] border border-slate-200 bg-white shadow-sm hover:shadow-md transition-all flex flex-col justify-between ${status.border}`}
+                    onClick={() => validPhone && toggleBroadcastSelect(customer)}
+                    className={`p-4 rounded-xl border-l-[6px] border shadow-xs hover:shadow-md transition-all flex flex-col justify-between ${
+                      validPhone ? 'cursor-pointer' : ''
+                    } ${
+                      isChecked
+                        ? 'ring-2 ring-emerald-500 border-emerald-400 bg-emerald-50/30'
+                        : 'border-slate-200 bg-white'
+                    } ${status.border}`}
                   >
                     <div>
-                      <div className="flex justify-between items-start mb-2">
-                        <h3 className="font-bold text-slate-800 text-base">{customer.name}</h3>
+                      <div className="flex justify-between items-start gap-2 mb-2">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            disabled={!validPhone}
+                            onChange={() => toggleBroadcastSelect(customer)}
+                            onClick={(e) => e.stopPropagation()}
+                            title={validPhone ? 'Select for bulk WhatsApp' : 'No valid phone number'}
+                            className="mt-1 w-4 h-4 accent-emerald-600 rounded cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+                          />
+                          <h3 className="font-bold text-slate-800 text-base truncate">{customer.name}</h3>
+                        </div>
                         {customer.creditDue > 0 && (
-                          <span className={`${status.badgeBg} ${status.text} text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider`}>
+                          <span className={`${status.badgeBg} ${status.text} text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider shrink-0`}>
                             Due: ₹{customer.creditDue.toFixed(2)}
                           </span>
                         )}
                       </div>
-                      <p className="text-xs text-slate-500 mb-1">📞 {customer.phone || 'N/A'}</p>
-                      <p className="text-xs text-slate-500 mb-3">🌍 {customer.village || 'No Village Recorded'}</p>
+                      <div className="flex items-center justify-between gap-2 mb-1 pl-6">
+                        <p className="text-xs text-slate-500">📞 {customer.phone || 'N/A'}</p>
+                        {!validPhone && (
+                          <span className="text-[10px] font-semibold text-slate-400 bg-slate-100 px-2 py-0.5 rounded">
+                            No WhatsApp #
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-500 mb-3 pl-6">🌍 {customer.village || 'No Village Recorded'}</p>
                     </div>
 
-                    <div className="flex items-center justify-between pt-3 border-t border-slate-100 gap-2">
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="flex items-center justify-between pt-3 border-t border-slate-100 gap-2"
+                    >
                       <button 
                         onClick={() => handleSelectCustomer(customer)}
                         className="text-xs font-bold text-blue-600 hover:underline"
@@ -1216,10 +2134,11 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                         📂 View Profile
                       </button>
                       <button 
-                        onClick={() => handleSendWhatsApp(customer)}
-                        className="bg-[#25D366] hover:bg-[#1ebe5d] text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow-sm flex items-center gap-1 transition-colors"
+                        onClick={() => handleSendWhatsApp(customer, broadcastText)}
+                        disabled={!validPhone || sendingSingleId === customer.id}
+                        className="bg-[#25D366] hover:bg-[#1ebe5d] disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow-xs flex items-center gap-1 transition-colors"
                       >
-                        <span>💬 Message</span>
+                        <span>{sendingSingleId === customer.id ? '⏳ Sending...' : '💬 Send'}</span>
                       </button>
                     </div>
                   </div>
@@ -1231,14 +2150,30 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
       ) : (
         <>
           <div ref={listRef} className="flex w-full md:w-1/3 bg-white rounded-2xl shadow-sm border border-slate-200 p-4 md:p-6 flex-col h-[55vh] md:h-full overflow-hidden shrink-0 mt-12 md:mt-0">
-            <div className="flex justify-between items-center mb-4 shrink-0">
+            <div className="flex flex-wrap justify-between items-center gap-2 mb-4 shrink-0">
               <h2 className={`text-2xl font-bold text-slate-800 ${isSidebarHidden ? 'ml-12 md:ml-12' : ''}`}>Customers</h2>
-              <button 
-                onClick={() => setIsFullPageView(true)}
-                className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold px-3 py-2 rounded-xl transition-colors shadow-sm whitespace-nowrap"
-              >
-                🔍 View All
-              </button>
+              <div className="flex items-center gap-1.5">
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowWaConnectModal(true)}
+                    className={`text-xs font-bold px-2.5 py-2 rounded-xl border transition-colors whitespace-nowrap ${
+                      waStatus.status === 'connected'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                        : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                    }`}
+                    title="Manage Shop WhatsApp Connection"
+                  >
+                    {waStatus.status === 'connected' ? '🟢 Linked' : '📱 Connect WA'}
+                  </button>
+                )}
+                <button 
+                  onClick={() => setIsFullPageView(true)}
+                  className="bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs font-bold px-3 py-2 rounded-xl transition-colors shadow-xs whitespace-nowrap"
+                >
+                  📢 Broadcast ({reachableAllCustomers.length})
+                </button>
+              </div>
             </div>
             
             <div className="flex flex-wrap gap-2 mb-4 shrink-0">
@@ -1256,19 +2191,19 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
               <select 
                 value={villageFilter}
                 onChange={(e) => setVillageFilter(e.target.value)}
-                className="bg-white border border-slate-200 text-slate-600 font-bold px-3 py-2 rounded-xl text-xs outline-none focus:ring-2 focus:ring-blue-500 shadow-sm min-w-[100px]"
+                className="bg-white border border-slate-200 text-slate-600 font-bold px-3 py-2 rounded-xl text-xs outline-none focus:ring-2 focus:ring-blue-500 shadow-xs min-w-[100px]"
               >
                 <option value="all">🌍 All Villages</option>
                 {uniqueVillages.map(v => <option key={v} value={v}>{v}</option>)}
               </select>
 
-              {currentUser?.role === 'admin' && (
+              {isAdmin && (
                 <button 
                   onClick={() => {
                     setShowCreditOnly(!showCreditOnly);
                     setCreditColorFilter('all'); 
                   }}
-                  className={`font-bold px-3 py-2 rounded-xl transition-colors shadow-sm whitespace-nowrap text-sm border flex items-center ${showCreditOnly ? 'bg-orange-100 text-orange-700 border-orange-300 hover:bg-orange-200' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
+                  className={`font-bold px-3 py-2 rounded-xl transition-colors shadow-xs whitespace-nowrap text-sm border flex items-center ${showCreditOnly ? 'bg-orange-100 text-orange-700 border-orange-300 hover:bg-orange-200' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
                   title="View customers with pending credit"
                 >
                   {showCreditOnly ? '👥 View All' : '💳 Credit Only'}
@@ -1277,7 +2212,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
 
               <button 
                 onClick={() => setShowAddCustomerModal(true)}
-                className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2 rounded-xl transition-colors whitespace-nowrap shadow-sm"
+                className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2 rounded-xl transition-colors whitespace-nowrap shadow-xs"
               >
                 + Add
               </button>
@@ -1288,25 +2223,25 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
               <div className="flex gap-2 mb-4 overflow-x-auto shrink-0 pb-1 custom-scrollbar">
                 <button 
                   onClick={() => setCreditColorFilter('all')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border ${creditColorFilter === 'all' ? 'bg-slate-800 text-white border-slate-800 shadow-sm' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border ${creditColorFilter === 'all' ? 'bg-slate-800 text-white border-slate-800 shadow-xs' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
                 >
                   All Credit
                 </button>
                 <button 
                   onClick={() => setCreditColorFilter('emerald')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border ${creditColorFilter === 'emerald' ? 'bg-emerald-500 text-white border-emerald-500 shadow-sm' : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'}`}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border ${creditColorFilter === 'emerald' ? 'bg-emerald-500 text-white border-emerald-500 shadow-xs' : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'}`}
                 >
                   🟢 <span className="hidden sm:inline">Green</span> (≤ 1M)
                 </button>
                 <button 
                   onClick={() => setCreditColorFilter('yellow')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border ${creditColorFilter === 'yellow' ? 'bg-yellow-500 text-white border-yellow-500 shadow-sm' : 'bg-yellow-50 text-yellow-700 border-yellow-200 hover:bg-yellow-100'}`}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border ${creditColorFilter === 'yellow' ? 'bg-yellow-500 text-white border-yellow-500 shadow-xs' : 'bg-yellow-50 text-yellow-700 border-yellow-200 hover:bg-yellow-100'}`}
                 >
                   🟡 <span className="hidden sm:inline">Yellow</span> (1-6M)
                 </button>
                 <button 
                   onClick={() => setCreditColorFilter('red')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border ${creditColorFilter === 'red' ? 'bg-red-500 text-white border-red-500 shadow-sm' : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'}`}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors border ${creditColorFilter === 'red' ? 'bg-red-500 text-white border-red-500 shadow-xs' : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'}`}
                 >
                   🔴 <span className="hidden sm:inline">Red</span> (&gt; 6M)
                 </button>
@@ -1315,7 +2250,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
 
             {/* Total Dynamic Credit Banner */}
             {totalFilteredCredit > 0 && (
-              <div className="bg-slate-800 rounded-xl p-3 mb-4 flex justify-between items-center shrink-0 shadow-sm transition-all">
+              <div className="bg-slate-800 rounded-xl p-3 mb-4 flex justify-between items-center shrink-0 shadow-xs transition-all">
                 <span className="text-slate-300 font-semibold text-[11px] uppercase tracking-widest">
                   Total Outstanding
                 </span>
@@ -1337,7 +2272,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                     <div 
                       key={customer.id} 
                       onClick={() => handleSelectCustomer(customer)}
-                      className={`p-4 rounded-xl border-l-[6px] border border-slate-200 cursor-pointer transition-all ${isSelected ? 'shadow-md ' + status.bg : 'bg-white hover:shadow-sm'} ${status.border}`}
+                      className={`p-4 rounded-xl border-l-[6px] border border-slate-200 cursor-pointer transition-all ${isSelected ? 'shadow-md ' + status.bg : 'bg-white hover:shadow-xs'} ${status.border}`}
                     >
                       <div className="flex justify-between items-start mb-1">
                         <h3 className="font-bold text-slate-800 truncate pr-2">{customer.name}</h3>
@@ -1378,7 +2313,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                     <div className="flex-1 min-w-0 w-full">
                       <div className="flex justify-between items-start w-full">
                         <h2 className="text-3xl font-bold text-slate-800 truncate pr-2">{selectedCustomer.name}</h2>
-                        {currentUser?.role === 'admin' && (
+                        {isAdmin && (
                           <button 
                             onClick={handleDeleteCustomer} 
                             className="text-xs font-bold text-red-400 hover:text-white border border-red-200 hover:bg-red-500 py-1.5 px-3 rounded-lg transition-colors shrink-0 bg-white"
@@ -1401,12 +2336,12 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                           </p>
                         </div>
                         <button onClick={() => setEditingCustomerObj(selectedCustomer)} className="text-blue-600 bg-white text-xs font-bold py-1.5 px-3 border border-blue-200 rounded-lg hover:bg-blue-50 transition-colors mt-2">
-                          ✏️ Edit Profile & Color
+                          ✏️ Edit Profile &amp; Color
                         </button>
                       </div>
                     </div>
                     
-                    <div className="bg-white border-2 border-slate-200 p-4 rounded-xl text-center shadow-sm min-w-[180px] w-full md:w-auto shrink-0 relative overflow-hidden">
+                    <div className="bg-white border-2 border-slate-200 p-4 rounded-xl text-center shadow-xs min-w-[180px] w-full md:w-auto shrink-0 relative overflow-hidden">
                       {selectedCustomer.creditDue > 0 && (
                         <div className={`absolute top-0 left-0 w-full h-1.5 ${getCustomerStatus(selectedCustomer).bg.replace('50', '400')}`}></div>
                       )}
@@ -1434,7 +2369,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                   </div>
 
                   {/* Action Bar: Settle Credit & Send WhatsApp */}
-                  <div className="mt-6 p-4 bg-white border border-slate-200 rounded-xl flex flex-col lg:flex-row gap-4 justify-between items-center shadow-sm">
+                  <div className="mt-6 p-4 bg-white border border-slate-200 rounded-xl flex flex-col lg:flex-row gap-4 justify-between items-center shadow-xs">
                     {selectedCustomer.creditDue > 0 && (
                       <form onSubmit={handleSettleCredit} className="flex flex-col sm:flex-row gap-2 w-full lg:w-auto items-center">
                         <input 
@@ -1452,19 +2387,23 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                           onChange={(e) => setPaymentNote(e.target.value)}
                           className="p-2.5 border border-slate-300 rounded-lg outline-none focus:ring-2 focus:ring-emerald-500 w-full sm:w-48 bg-slate-50 text-sm"
                         />
-                        <button type="submit" className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-600 text-white font-bold px-4 py-2.5 rounded-lg transition-colors shadow-sm whitespace-nowrap shrink-0">
+                        <button type="submit" className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-600 text-white font-bold px-4 py-2.5 rounded-lg transition-colors shadow-xs whitespace-nowrap shrink-0">
                           💵 Receive
                         </button>
                       </form>
                     )}
                     
-                    <button onClick={() => handleSendWhatsApp(selectedCustomer)} className="w-full lg:w-auto bg-[#25D366] hover:bg-[#1ebe5d] text-white font-bold px-4 py-2.5 rounded-lg flex items-center justify-center gap-2 transition-colors shadow-sm shrink-0">
-                      <span>💬 Send Reminder</span>
+                    <button
+                      onClick={() => handleSendWhatsApp(selectedCustomer)}
+                      disabled={sendingSingleId === selectedCustomer.id}
+                      className="w-full lg:w-auto bg-[#25D366] hover:bg-[#1ebe5d] disabled:opacity-50 text-white font-bold px-4 py-2.5 rounded-lg flex items-center justify-center gap-2 transition-colors shadow-xs shrink-0"
+                    >
+                      <span>{sendingSingleId === selectedCustomer.id ? '⏳ Sending...' : '💬 Send Reminder'}</span>
                     </button>
                   </div>
 
                   {/* Manual Credit (Udhaar) Entry Section */}
-                  <div className="mt-4 p-4 bg-orange-50 border border-orange-200 rounded-xl shadow-sm">
+                  <div className="mt-4 p-4 bg-orange-50 border border-orange-200 rounded-xl shadow-xs">
                     <h3 className="text-xs font-bold text-orange-800 uppercase tracking-wider mb-3">➕ Add Manual Credit (Udhaar Entry)</h3>
                     <form onSubmit={handleManualCreditSubmit} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                       <div className="sm:col-span-3">
@@ -1497,7 +2436,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                         />
                       </div>
                       <div className="sm:col-span-2">
-                        <button type="submit" className="w-full bg-orange-600 hover:bg-orange-700 text-white font-bold p-2.5 rounded-lg transition-colors shadow-sm text-sm whitespace-nowrap">
+                        <button type="submit" className="w-full bg-orange-600 hover:bg-orange-700 text-white font-bold p-2.5 rounded-lg transition-colors shadow-xs text-sm whitespace-nowrap">
                           Add Credit
                         </button>
                       </div>
@@ -1514,7 +2453,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                       <h3 className="text-lg font-bold text-slate-800 mb-4 border-b border-slate-200 pb-2">Manual Credit Logs</h3>
                       <div className="space-y-3">
                         {selectedCustomer.creditHistory.map(credit => (
-                          <div key={credit.id} className="bg-orange-50 border border-orange-200 p-4 rounded-xl flex flex-col sm:flex-row justify-between sm:items-center gap-2 hover:shadow-sm transition-shadow">
+                          <div key={credit.id} className="bg-orange-50 border border-orange-200 p-4 rounded-xl flex flex-col sm:flex-row justify-between sm:items-center gap-2 hover:shadow-xs transition-shadow">
                             <div>
                               <div className="flex items-center gap-2">
                                 <span className="font-bold text-orange-700">📦 Credit Added</span>
@@ -1526,7 +2465,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                               <span className="font-bold text-orange-700 text-lg">+ ₹{credit.amount.toFixed(2)}</span>
                               <button 
                                 onClick={() => openEditCredit(credit)} 
-                                className="bg-white border border-orange-200 text-orange-600 hover:bg-orange-600 hover:text-white p-2 rounded-lg transition-colors shadow-sm text-xs font-bold shrink-0"
+                                className="bg-white border border-orange-200 text-orange-600 hover:bg-orange-600 hover:text-white p-2 rounded-lg transition-colors shadow-xs text-xs font-bold shrink-0"
                               >
                                 ✏️ Edit
                               </button>
@@ -1543,7 +2482,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                       <h3 className="text-lg font-bold text-slate-800 mb-4 border-b border-slate-200 pb-2">Received Payments</h3>
                       <div className="space-y-3">
                         {selectedCustomer.paymentHistory.map(payment => (
-                          <div key={payment.id} className="bg-emerald-50 border border-emerald-200 p-4 rounded-xl flex flex-col sm:flex-row justify-between sm:items-center gap-2 hover:shadow-sm transition-shadow">
+                          <div key={payment.id} className="bg-emerald-50 border border-emerald-200 p-4 rounded-xl flex flex-col sm:flex-row justify-between sm:items-center gap-2 hover:shadow-xs transition-shadow">
                             <div>
                               <div className="flex items-center gap-2">
                                 <span className="font-bold text-emerald-700">💰 Payment Logged</span>
@@ -1555,7 +2494,7 @@ export default function Customers({ currentUser, customers, setCustomers, billHi
                               <span className="font-bold text-emerald-700 text-lg">+ ₹{payment.amount.toFixed(2)}</span>
                               <button 
                                 onClick={() => openEditPayment(payment)} 
-                                className="bg-white border border-emerald-200 text-emerald-600 hover:bg-emerald-600 hover:text-white p-2 rounded-lg transition-colors shadow-sm text-xs font-bold shrink-0"
+                                className="bg-white border border-emerald-200 text-emerald-600 hover:bg-emerald-600 hover:text-white p-2 rounded-lg transition-colors shadow-xs text-xs font-bold shrink-0"
                               >
                                 ✏️ Edit
                               </button>

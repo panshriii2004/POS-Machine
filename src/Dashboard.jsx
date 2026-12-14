@@ -6,6 +6,7 @@ import { useReactToPrint } from 'react-to-print';
 import { collection, writeBatch, doc } from 'firebase/firestore';
 import { db } from './firebase';
 import { printReceipt, getReceiptFooterLines } from './utils/printer';
+import { buildUpiUri, generateQrDataUrl } from './utils/upiQr';
 
 const roundAmt = (val) => Math.round(Number(val) || 0) || 0;
 const roundQty = (val) => Math.round((Number(val) || 0) * 1000) / 1000;
@@ -465,6 +466,7 @@ export default function Dashboard({
           paymentSplit: isMultiPayment
             ? { cash: splitCashAmt, online: splitOnlineAmt, credit: splitCreditAmt }
             : null,
+          upiId: receiptConfig?.showUpiQr ? receiptConfig?.upiId?.trim() : '',
         },
       });
 
@@ -1318,6 +1320,46 @@ export default function Dashboard({
                           <div>{activeCart.paymentMethod} : Rs {total}</div>
                         </>
                       )}
+                    </div>
+                    <div className="border-b border-dashed border-black mt-2 mb-3"></div>
+                  </>
+                )}
+
+                {receiptConfig?.showUpiQr && receiptConfig?.upiId?.trim() && (
+                  <>
+                    <div className="flex flex-col items-center text-center my-2">
+                      <div
+                        className="font-bold text-black uppercase tracking-wider mb-1"
+                        style={{ fontSize: receiptSmallTextSize }}
+                      >
+                        Scan &amp; Pay via UPI
+                      </div>
+                      <img
+                        src={generateQrDataUrl(
+                          buildUpiUri({
+                            upiId: receiptConfig.upiId,
+                            payeeName:
+                              receiptConfig?.headerText ||
+                              storeDetails?.name ||
+                              'CHITRANJAN CLOTH STORE',
+                            amount: total,
+                          }),
+                          printerSize === '58mm' ? 120 : 145
+                        )}
+                        alt="UPI Payment QR"
+                        className="bg-white p-1 border border-slate-300"
+                        style={{
+                          width: printerSize === '58mm' ? '110px' : '130px',
+                          height: printerSize === '58mm' ? '110px' : '130px',
+                          imageRendering: 'pixelated',
+                        }}
+                      />
+                      <div
+                        className="font-semibold text-slate-800 mt-1 break-all"
+                        style={{ fontSize: receiptSmallTextSize }}
+                      >
+                        UPI ID: {receiptConfig.upiId.trim()}
+                      </div>
                     </div>
                     <div className="border-b border-dashed border-black mt-2 mb-3"></div>
                   </>
